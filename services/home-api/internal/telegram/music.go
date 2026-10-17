@@ -280,7 +280,9 @@ func (b *Bot) showMusic(ctx context.Context, chatID int64, offset int) {
 		rows = append(rows, page)
 	}
 	rows = append(rows, []InlineKeyboardButton{{Text: "← Меню", CallbackData: "menu:home"}})
-	_ = b.api.sendMessage(ctx, chatID, "🎵 <b>Музыка</b>\nНажмите на трек для прослушивания или скачивания.", InlineKeyboardMarkup{Rows: rows})
+	_ = b.api.sendRichMessage(ctx, chatID,
+		fmt.Sprintf("<h1>🎵 Музыка</h1><p>В медиатеке %d треков.</p><p>Выберите композицию, чтобы слушать её или скачать.</p>", len(items)),
+		fmt.Sprintf("🎵 <b>Музыка</b>\nТреков: %d\nНажмите на композицию для прослушивания или скачивания.", len(items)), InlineKeyboardMarkup{Rows: rows})
 }
 
 func (b *Bot) showMusicTrack(ctx context.Context, chatID, id int64) {

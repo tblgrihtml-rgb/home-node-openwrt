@@ -67,3 +67,38 @@ func TestSendMessageFallsBackWhenRichMessagesUnavailable(t *testing.T) {
 		t.Fatalf("rich calls=%d legacy calls=%d; want 1 and 2", richCalls, legacyCalls)
 	}
 }
+
+func TestSendRichMessageUsesLegacyRenderingOnFallback(t *testing.T) {
+	var richPayload, legacyPayload map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/sendRichMessage") {
+			if err := json.NewDecoder(r.Body).Decode(&richPayload); err != nil {
+				t.Errorf("decode rich request: %v", err)
+			}
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&legacyPayload); err != nil {
+			t.Errorf("decode legacy request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true,"result":{}}`))
+	}))
+	defer server.Close()
+
+	client := newAPIClient(server.URL, "test-token", "", "", "")
+	keyboard := InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{{{Text: "Open", CallbackData: "open"}}}}
+	if err := client.sendRichMessage(context.Background(), 123, "<h1>Title</h1>", "<b>Title</b>", keyboard); err != nil {
+		t.Fatalf("sendRichMessage: %v", err)
+	}
+	rich, ok := richPayload["rich_message"].(map[string]any)
+	if !ok || rich["html"] != "<h1>Title</h1>" {
+		t.Fatalf("rich_message = %#v", richPayload["rich_message"])
+	}
+	if legacyPayload["text"] != "<b>Title</b>" {
+		t.Fatalf("legacy text = %#v, want simplified rendering", legacyPayload["text"])
+	}
+	if _, ok := legacyPayload["reply_markup"]; !ok {
+		t.Fatal("reply_markup was not preserved on fallback")
+	}
+}

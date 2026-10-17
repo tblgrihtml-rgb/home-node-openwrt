@@ -121,8 +121,9 @@ func (b *Bot) SendTestMessage(ctx context.Context) error {
 	if !paired {
 		return errors.New("Telegram-владелец ещё не привязан")
 	}
-	return b.api.sendMessage(ctx, owner.ChatID,
-		"✅ <b>Home Node на связи</b>\nСообщения бота проходят через VPN.", InlineKeyboardMarkup{})
+	return b.api.sendRichMessage(ctx, owner.ChatID,
+		"<h1>✅ Home Node на связи</h1><p>Бот подключён и готов к работе.</p><hr/><p>Можно искать медиа, открывать медиатеку и управлять загрузками.</p>",
+		"✅ <b>Home Node на связи</b>\nБот подключён и готов к работе. Можно искать медиа, открывать медиатеку и управлять загрузками.", InlineKeyboardMarkup{})
 }
 
 func (b *Bot) Run(ctx context.Context) {
@@ -604,8 +605,9 @@ func (b *Bot) mainMenu(ctx context.Context, chatID int64) {
 	b.mu.Lock()
 	b.awaitingSearch = false
 	b.mu.Unlock()
-	_ = b.api.sendMessage(ctx, chatID,
-		"🏠 <b>Home Node</b>\n\nПоиск, медиатека, музыка и управление загрузками.", b.mainKeyboard())
+	_ = b.api.sendRichMessage(ctx, chatID,
+		"<h1>🏠 Home Node</h1><p>Ваш домашний медиацентр</p><hr/><ul><li>Поиск аниме и фильмов</li><li>Медиатека и музыка</li><li>Управление загрузками</li></ul>",
+		"🏠 <b>Home Node</b>\n\nПоиск аниме и фильмов, медиатека, музыка и управление загрузками.", b.mainKeyboard())
 }
 
 func (b *Bot) mainKeyboard() InlineKeyboardMarkup {
@@ -670,7 +672,7 @@ func (b *Bot) search(ctx context.Context, chatID int64, query string) {
 	}()
 	anime, tracker := <-animeCh, <-trackerCh
 	rows := make([][]InlineKeyboardButton, 0, 11)
-	lines := []string{"🔍 <b>Результаты поиска</b>"}
+	lines := []string{"<h1>🔍 Результаты поиска</h1><p>Запрос: <b>«" + html.EscapeString(query) + "»</b></p>"}
 	b.mu.Lock()
 	for i, item := range anime.items {
 		if i >= 5 {
@@ -689,17 +691,29 @@ func (b *Bot) search(ctx context.Context, chatID int64, query string) {
 		rows = append(rows, []InlineKeyboardButton{{Text: fmt.Sprintf("RuTracker · %s · %d↑", short(item.title, 31), item.seeds), CallbackData: key}})
 	}
 	b.mu.Unlock()
+	if len(anime.items) > 0 {
+		lines = append(lines, fmt.Sprintf("<p><b>AniLiberty</b> · %d найдено</p>", len(anime.items)))
+	}
+	if len(tracker.items) > 0 {
+		lines = append(lines, fmt.Sprintf("<p><b>RuTracker</b> · %d найдено</p>", len(tracker.items)))
+	}
 	if anime.err != nil {
-		lines = append(lines, "\nAniLiberty: "+html.EscapeString(anime.err.Error()))
+		lines = append(lines, "<p><b>AniLiberty:</b> "+html.EscapeString(anime.err.Error())+"</p>")
 	}
 	if tracker.err != nil {
-		lines = append(lines, "\nRuTracker: "+html.EscapeString(tracker.err.Error()))
+		lines = append(lines, "<p><b>RuTracker:</b> "+html.EscapeString(tracker.err.Error())+"</p>")
 	}
 	if len(rows) == 0 {
-		lines = append(lines, "\nНичего не найдено.")
+		lines = append(lines, "<blockquote>Ничего не найдено. Попробуйте изменить запрос.</blockquote>")
 	}
 	rows = append(rows, []InlineKeyboardButton{{Text: "← Меню", CallbackData: "menu:home"}})
-	_ = b.api.sendMessage(ctx, chatID, strings.Join(lines, ""), InlineKeyboardMarkup{Rows: rows})
+	legacy := fmt.Sprintf("🔍 <b>Результаты поиска</b>\nЗапрос: «%s»", html.EscapeString(query))
+	if len(rows) == 1 {
+		legacy += "\nНичего не найдено."
+	} else {
+		legacy += fmt.Sprintf("\nНайдено: %d", len(rows)-1)
+	}
+	_ = b.api.sendRichMessage(ctx, chatID, strings.Join(lines, ""), legacy, InlineKeyboardMarkup{Rows: rows})
 }
 
 func (b *Bot) showAnimeTorrents(ctx context.Context, chatID, releaseID int64) {
@@ -772,7 +786,9 @@ func (b *Bot) showDownloads(ctx context.Context, chatID int64) {
 		return
 	}
 	rows = append(rows, []InlineKeyboardButton{{Text: "↻ Обновить", CallbackData: "menu:downloads"}, {Text: "← Меню", CallbackData: "menu:home"}})
-	_ = b.api.sendMessage(ctx, chatID, "⬇️ <b>Загрузки</b>\nВыберите задачу для управления:", InlineKeyboardMarkup{Rows: rows})
+	_ = b.api.sendRichMessage(ctx, chatID,
+		fmt.Sprintf("<h1>⬇️ Загрузки</h1><p>Активных и сохранённых задач: <b>%d</b></p><p>Выберите задачу ниже, чтобы посмотреть скорость, прогресс и действия.</p>", len(items)),
+		fmt.Sprintf("⬇️ <b>Загрузки</b>\nЗадач: %d\nВыберите задачу для управления:", len(items)), InlineKeyboardMarkup{Rows: rows})
 }
 
 func (b *Bot) showDownload(ctx context.Context, chatID, id int64) {
@@ -857,10 +873,21 @@ func (b *Bot) showLibrary(ctx context.Context, chatID int64) {
 		} else if item.Category == "music" {
 			category = "Музыка"
 		}
-		lines = append(lines, fmt.Sprintf("\n• <b>%s</b> — %s, %d файл(ов), %s",
+		lines = append(lines, fmt.Sprintf("<li><b>%s</b> — %s, %d файл(ов), %s</li>",
 			html.EscapeString(item.Title), category, item.FileCount, humanBytes(item.Size)))
 	}
-	_ = b.api.sendMessage(ctx, chatID, strings.Join(lines, ""), InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{
+	rich := "<h1>🎞 Медиатека</h1><p>Ваши файлы на домашнем диске</p><ul>" + strings.Join(lines[1:], "") + "</ul>"
+	legacy := "🎞 <b>Медиатека</b>\n"
+	for _, item := range items[:min(len(items), 12)] {
+		category := "Фильм"
+		if item.Category == "anime" {
+			category = "Аниме"
+		} else if item.Category == "music" {
+			category = "Музыка"
+		}
+		legacy += fmt.Sprintf("\n• <b>%s</b> — %s, %d файл(ов), %s", html.EscapeString(item.Title), category, item.FileCount, humanBytes(item.Size))
+	}
+	_ = b.api.sendRichMessage(ctx, chatID, rich, legacy, InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{
 		{{Text: "📱 Открыть медиатеку", CallbackData: "menu:app"}},
 		{{Text: "← Меню", CallbackData: "menu:home"}},
 	}})

@@ -168,10 +168,20 @@ func (c *apiClient) call(ctx context.Context, method string, payload any, target
 }
 
 func (c *apiClient) sendMessage(ctx context.Context, chatID int64, text string, keyboard InlineKeyboardMarkup) error {
+	return c.sendMessageWithRichFallback(ctx, chatID, text, text, keyboard)
+}
+
+// sendRichMessage sends native Rich Messages where available and keeps a
+// separate legacy-HTML rendering for Bot API servers that do not support it.
+func (c *apiClient) sendRichMessage(ctx context.Context, chatID int64, richHTML, legacyHTML string, keyboard InlineKeyboardMarkup) error {
+	return c.sendMessageWithRichFallback(ctx, chatID, richHTML, legacyHTML, keyboard)
+}
+
+func (c *apiClient) sendMessageWithRichFallback(ctx context.Context, chatID int64, richHTML, legacyHTML string, keyboard InlineKeyboardMarkup) error {
 	if c.richMessageMode.Load() >= 0 {
 		payload := map[string]any{
 			"chat_id":      chatID,
-			"rich_message": map[string]string{"html": text},
+			"rich_message": map[string]string{"html": richHTML},
 		}
 		if len(keyboard.Rows) > 0 {
 			payload["reply_markup"] = keyboard
@@ -186,7 +196,7 @@ func (c *apiClient) sendMessage(ctx context.Context, chatID int64, text string, 
 	}
 	payload := map[string]any{
 		"chat_id":                  chatID,
-		"text":                     text,
+		"text":                     legacyHTML,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
 	}
