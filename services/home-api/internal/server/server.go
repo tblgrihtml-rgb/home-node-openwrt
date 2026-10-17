@@ -19,7 +19,6 @@ import (
 
 	"homenode/services/home-api/internal/aniliberty"
 	"homenode/services/home-api/internal/config"
-	"homenode/services/home-api/internal/music"
 	"homenode/services/home-api/internal/rutracker"
 	"homenode/services/home-api/internal/store"
 	"homenode/services/home-api/internal/telegram"
@@ -36,7 +35,6 @@ type Server struct {
 	transmission *transmission.Client
 	store        *store.Store
 	telegram     *telegram.Bot
-	music        *music.Client
 	logger       *slog.Logger
 	handler      http.Handler
 	mangaMu      sync.Mutex
@@ -54,11 +52,6 @@ type MediaFile struct {
 
 func New(cfg config.Config, anime *aniliberty.Client, tracker *rutracker.Client, transmissionClient *transmission.Client, database *store.Store, telegramBot *telegram.Bot, logger *slog.Logger) (*Server, error) {
 	s := &Server{cfg: cfg, anime: anime, tracker: tracker, transmission: transmissionClient, store: database, telegram: telegramBot, logger: logger, mangaCache: make(map[string]mangaIndex)}
-	var err error
-	s.music, err = music.New(filepath.Join(filepath.Dir(cfg.DatabasePath), "music-community-session.json"))
-	if err != nil {
-		return nil, fmt.Errorf("music provider setup: %w", err)
-	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /login", s.loginPage)
 	mux.HandleFunc("GET /login.js", s.loginScript)
@@ -83,14 +76,6 @@ func New(cfg config.Config, anime *aniliberty.Client, tracker *rutracker.Client,
 	mux.Handle("POST /api/devices/{mac}/vpn", s.auth(s.mutation(http.HandlerFunc(s.deviceVPN))))
 	mux.Handle("DELETE /api/devices/{mac}/vpn", s.auth(s.mutation(http.HandlerFunc(s.deviceVPN))))
 	mux.Handle("GET /api/downloads", s.auth(http.HandlerFunc(s.downloads)))
-	mux.Handle("GET /api/music/search", s.auth(http.HandlerFunc(s.musicSearch)))
-	mux.Handle("GET /api/music/status", s.auth(http.HandlerFunc(s.musicStatus)))
-	mux.Handle("GET /api/music/jobs", s.auth(http.HandlerFunc(s.musicJobs)))
-	mux.Handle("POST /api/music/jobs", s.auth(s.mutation(http.HandlerFunc(s.musicJobAdd))))
-	mux.Handle("POST /api/music/jobs/{id}/retry", s.auth(s.mutation(http.HandlerFunc(s.musicJobRetry))))
-	mux.Handle("DELETE /api/music/jobs/{id}", s.auth(s.mutation(http.HandlerFunc(s.musicJobRemove))))
-	mux.Handle("POST /api/music/verify/start", s.auth(s.mutation(http.HandlerFunc(s.musicVerifyStart))))
-	mux.Handle("POST /api/music/verify/complete", s.auth(s.mutation(http.HandlerFunc(s.musicVerifyComplete))))
 	mux.Handle("POST /api/downloads/{torrentID}/start", s.auth(s.mutation(http.HandlerFunc(s.downloadStart))))
 	mux.Handle("POST /api/downloads/{torrentID}/stop", s.auth(s.mutation(http.HandlerFunc(s.downloadStop))))
 	mux.Handle("DELETE /api/downloads/{torrentID}/data", s.auth(s.mutation(http.HandlerFunc(s.downloadDeleteData))))
