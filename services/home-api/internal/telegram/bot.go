@@ -62,13 +62,14 @@ type Bot struct {
 	pairingAttempts int
 	awaitingSearch  bool
 	titleCache      map[string]string
+	libraryMessages map[int64]int64
 }
 
 func New(cfg Config, database *store.Store, logger *slog.Logger) *Bot {
 	return &Bot{
 		cfg: cfg, api: newAPIClient(cfg.APIBaseURL, cfg.Token, cfg.BindAddress, cfg.MacFilesPrefix, cfg.RouterFilesPrefix),
 		local: newLocalClient(cfg.InternalURL, cfg.APIUser, cfg.APIPassword),
-		store: database, logger: logger, titleCache: make(map[string]string),
+		store: database, logger: logger, titleCache: make(map[string]string), libraryMessages: make(map[int64]int64),
 	}
 }
 
@@ -869,7 +870,7 @@ func (b *Bot) showLibrary(ctx context.Context, chatID int64) {
 		return
 	}
 	if len(items) == 0 {
-		_ = b.api.sendMessage(ctx, chatID, "🎞 Медиатека пока пуста.", b.mainKeyboard())
+		b.sendLibraryMessage(ctx, chatID, "<h1>🎞 Медиатека</h1><p>Пока здесь нет файлов.</p>", "🎞 <b>Медиатека</b>\nПока здесь нет файлов.", b.mainKeyboard())
 		return
 	}
 	counts := map[string]int{}
@@ -896,7 +897,7 @@ func (b *Bot) showLibrary(ctx context.Context, chatID int64) {
 	)
 	rich := "<h1>🎞 Медиатека</h1><p>Выберите раздел</p><ul>" + strings.Join(richRows, "") + "</ul>"
 	legacy := "🎞 <b>Медиатека</b>\nВыберите раздел:\n" + strings.Join(legacyRows, "\n")
-	_ = b.api.sendRichMessage(ctx, chatID, rich, legacy, InlineKeyboardMarkup{Rows: rows})
+	b.sendLibraryMessage(ctx, chatID, rich, legacy, InlineKeyboardMarkup{Rows: rows})
 }
 
 const libraryPageSize = 8
@@ -920,7 +921,7 @@ func (b *Bot) showLibraryCategory(ctx context.Context, chatID int64, category st
 		}
 	}
 	if len(filtered) == 0 {
-		_ = b.api.sendMessage(ctx, chatID, "В разделе пока нет файлов.", InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{{{Text: "← Разделы", CallbackData: "lib"}}}})
+		b.sendLibraryMessage(ctx, chatID, "<h1>"+label+"</h1><p>В разделе пока нет файлов.</p>", "<b>"+label+"</b>\nВ разделе пока нет файлов.", InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{{{Text: "← Разделы", CallbackData: "lib"}}}})
 		return
 	}
 	if offset >= len(filtered) {
@@ -951,7 +952,26 @@ func (b *Bot) showLibraryCategory(ctx context.Context, chatID int64, category st
 		[]InlineKeyboardButton{{Text: "← Разделы", CallbackData: "lib"}},
 		[]InlineKeyboardButton{{Text: "🏠 Меню", CallbackData: "menu:home"}},
 	)
-	_ = b.api.sendRichMessage(ctx, chatID, rich, legacy, InlineKeyboardMarkup{Rows: keyboardRows})
+	b.sendLibraryMessage(ctx, chatID, rich, legacy, InlineKeyboardMarkup{Rows: keyboardRows})
+}
+
+func (b *Bot) sendLibraryMessage(ctx context.Context, chatID int64, richHTML, legacyHTML string, keyboard InlineKeyboardMarkup) {
+	messageID, err := b.api.sendRichMessageTracked(ctx, chatID, richHTML, legacyHTML, keyboard)
+	if err != nil {
+		b.logger.Warn("send Telegram library message", "error", err)
+		return
+	}
+	b.mu.Lock()
+	previousID := b.libraryMessages[chatID]
+	if messageID > 0 {
+		b.libraryMessages[chatID] = messageID
+	}
+	b.mu.Unlock()
+	if previousID > 0 && previousID != messageID {
+		if err := b.api.deleteMessage(ctx, chatID, previousID); err != nil {
+			b.logger.Debug("delete previous Telegram library message", "error", err)
+		}
+	}
 }
 
 func (b *Bot) authorized(ctx context.Context, userID, chatID int64) bool {

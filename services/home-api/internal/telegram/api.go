@@ -177,7 +177,16 @@ func (c *apiClient) sendRichMessage(ctx context.Context, chatID int64, richHTML,
 	return c.sendMessageWithRichFallback(ctx, chatID, richHTML, legacyHTML, keyboard)
 }
 
+func (c *apiClient) sendRichMessageTracked(ctx context.Context, chatID int64, richHTML, legacyHTML string, keyboard InlineKeyboardMarkup) (int64, error) {
+	return c.sendMessageWithRichFallbackTracked(ctx, chatID, richHTML, legacyHTML, keyboard)
+}
+
 func (c *apiClient) sendMessageWithRichFallback(ctx context.Context, chatID int64, richHTML, legacyHTML string, keyboard InlineKeyboardMarkup) error {
+	_, err := c.sendMessageWithRichFallbackTracked(ctx, chatID, richHTML, legacyHTML, keyboard)
+	return err
+}
+
+func (c *apiClient) sendMessageWithRichFallbackTracked(ctx context.Context, chatID int64, richHTML, legacyHTML string, keyboard InlineKeyboardMarkup) (int64, error) {
 	if c.richMessageMode.Load() >= 0 {
 		payload := map[string]any{
 			"chat_id":      chatID,
@@ -186,11 +195,12 @@ func (c *apiClient) sendMessageWithRichFallback(ctx context.Context, chatID int6
 		if len(keyboard.Rows) > 0 {
 			payload["reply_markup"] = keyboard
 		}
-		if err := c.call(ctx, "sendRichMessage", payload, nil); err == nil {
+		var message Message
+		if err := c.call(ctx, "sendRichMessage", payload, &message); err == nil {
 			c.richMessageMode.Store(1)
-			return nil
+			return message.ID, nil
 		} else if !errors.Is(err, errRichMessagesUnsupported) {
-			return err
+			return 0, err
 		}
 		c.richMessageMode.Store(-1)
 	}
@@ -203,7 +213,15 @@ func (c *apiClient) sendMessageWithRichFallback(ctx context.Context, chatID int6
 	if len(keyboard.Rows) > 0 {
 		payload["reply_markup"] = keyboard
 	}
-	return c.call(ctx, "sendMessage", payload, nil)
+	var message Message
+	if err := c.call(ctx, "sendMessage", payload, &message); err != nil {
+		return 0, err
+	}
+	return message.ID, nil
+}
+
+func (c *apiClient) deleteMessage(ctx context.Context, chatID, messageID int64) error {
+	return c.call(ctx, "deleteMessage", map[string]any{"chat_id": chatID, "message_id": messageID}, nil)
 }
 
 func (c *apiClient) answerCallback(ctx context.Context, id, text string) {

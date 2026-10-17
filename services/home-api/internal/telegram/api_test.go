@@ -102,3 +102,32 @@ func TestSendRichMessageUsesLegacyRenderingOnFallback(t *testing.T) {
 		t.Fatal("reply_markup was not preserved on fallback")
 	}
 }
+
+func TestSendRichMessageTrackedReturnsIDAndCanDeleteMessage(t *testing.T) {
+	var methods []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/sendRichMessage") {
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":456}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+	}))
+	defer server.Close()
+
+	client := newAPIClient(server.URL, "test-token", "", "", "")
+	messageID, err := client.sendRichMessageTracked(context.Background(), 123, "<h1>Library</h1>", "Library", InlineKeyboardMarkup{})
+	if err != nil {
+		t.Fatalf("sendRichMessageTracked: %v", err)
+	}
+	if messageID != 456 {
+		t.Fatalf("message ID = %d, want 456", messageID)
+	}
+	if err := client.deleteMessage(context.Background(), 123, messageID); err != nil {
+		t.Fatalf("deleteMessage: %v", err)
+	}
+	if len(methods) != 2 || !strings.HasSuffix(methods[1], "/deleteMessage") {
+		t.Fatalf("methods = %v, want sendRichMessage then deleteMessage", methods)
+	}
+}
