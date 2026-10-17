@@ -586,6 +586,16 @@ func (b *Bot) handleCallback(ctx context.Context, callback *CallbackQuery) {
 		if id, ok := callbackIntAllowZero(parts, 1); ok {
 			b.showMusic(ctx, chatID, int(id))
 		}
+	case "lib":
+		if len(parts) == 1 {
+			b.showLibrary(ctx, chatID)
+			return
+		}
+		if len(parts) == 3 {
+			if offset, ok := callbackIntAllowZero(parts, 2); ok {
+				b.showLibraryCategory(ctx, chatID, parts[1], int(offset))
+			}
+		}
 	case "track":
 		if id, ok := callbackInt(parts, 1); ok {
 			b.showMusicTrack(ctx, chatID, id)
@@ -862,35 +872,86 @@ func (b *Bot) showLibrary(ctx context.Context, chatID int64) {
 		_ = b.api.sendMessage(ctx, chatID, "🎞 Медиатека пока пуста.", b.mainKeyboard())
 		return
 	}
-	rowsHTML := make([]string, 0, min(len(items), 12))
-	for i, item := range items {
-		if i >= 12 {
-			break
-		}
-		category := "Фильм"
-		if item.Category == "anime" {
-			category = "Аниме"
-		} else if item.Category == "music" {
-			category = "Музыка"
-		}
-		rowsHTML = append(rowsHTML, fmt.Sprintf("<tr><td><b>%s</b></td><td>%s</td><td>%d</td><td>%s</td></tr>",
-			html.EscapeString(item.Title), category, item.FileCount, humanBytes(item.Size)))
+	counts := map[string]int{}
+	for _, item := range items {
+		counts[item.Category]++
 	}
-	rich := "<h1>🎞 Медиатека</h1><p>Ваши файлы на домашнем диске</p><table><thead><tr><th>Название</th><th>Тип</th><th>Файлы</th><th>Объём</th></tr></thead><tbody>" + strings.Join(rowsHTML, "") + "</tbody></table>"
-	legacy := "🎞 <b>Медиатека</b>\n"
-	for _, item := range items[:min(len(items), 12)] {
-		category := "Фильм"
-		if item.Category == "anime" {
-			category = "Аниме"
-		} else if item.Category == "music" {
-			category = "Музыка"
-		}
-		legacy += fmt.Sprintf("\n• <b>%s</b> — %s, %d файл(ов), %s", html.EscapeString(item.Title), category, item.FileCount, humanBytes(item.Size))
+	categories := []struct{ key, label, icon string }{
+		{"movies", "Фильмы", "🎬"}, {"anime", "Аниме", "🌸"}, {"music", "Музыка", "🎵"},
 	}
-	_ = b.api.sendRichMessage(ctx, chatID, rich, legacy, InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{
-		{{Text: "📱 Открыть медиатеку", CallbackData: "menu:app"}},
-		{{Text: "← Меню", CallbackData: "menu:home"}},
-	}})
+	rows := make([][]InlineKeyboardButton, 0, len(categories)+2)
+	var richRows, legacyRows []string
+	for _, category := range categories {
+		count := counts[category.key]
+		if count == 0 {
+			continue
+		}
+		rows = append(rows, []InlineKeyboardButton{{Text: fmt.Sprintf("%s %s · %d", category.icon, category.label, count), CallbackData: "lib:" + category.key + ":0"}})
+		richRows = append(richRows, fmt.Sprintf("<li><b>%s</b> · %d тайтлов</li>", category.label, count))
+		legacyRows = append(legacyRows, fmt.Sprintf("• <b>%s</b> — %d тайтлов", category.label, count))
+	}
+	rows = append(rows,
+		[]InlineKeyboardButton{{Text: "📱 Открыть медиатеку на сайте", CallbackData: "menu:app"}},
+		[]InlineKeyboardButton{{Text: "← Меню", CallbackData: "menu:home"}},
+	)
+	rich := "<h1>🎞 Медиатека</h1><p>Выберите раздел</p><ul>" + strings.Join(richRows, "") + "</ul>"
+	legacy := "🎞 <b>Медиатека</b>\nВыберите раздел:\n" + strings.Join(legacyRows, "\n")
+	_ = b.api.sendRichMessage(ctx, chatID, rich, legacy, InlineKeyboardMarkup{Rows: rows})
+}
+
+const libraryPageSize = 8
+
+func (b *Bot) showLibraryCategory(ctx context.Context, chatID int64, category string, offset int) {
+	labels := map[string]string{"movies": "Фильмы", "anime": "Аниме", "music": "Музыка"}
+	label, ok := labels[category]
+	if !ok {
+		b.showLibrary(ctx, chatID)
+		return
+	}
+	items, err := b.local.library(ctx)
+	if err != nil {
+		b.sendError(ctx, chatID, err)
+		return
+	}
+	filtered := make([]libraryTitle, 0)
+	for _, item := range items {
+		if item.Category == category {
+			filtered = append(filtered, item)
+		}
+	}
+	if len(filtered) == 0 {
+		_ = b.api.sendMessage(ctx, chatID, "В разделе пока нет файлов.", InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{{{Text: "← Разделы", CallbackData: "lib"}}}})
+		return
+	}
+	if offset >= len(filtered) {
+		offset = ((len(filtered) - 1) / libraryPageSize) * libraryPageSize
+	}
+	end := min(offset+libraryPageSize, len(filtered))
+	page := filtered[offset:end]
+	rowsHTML := make([]string, 0, len(page))
+	legacy := fmt.Sprintf("🎞 <b>%s</b> · %d–%d из %d\n", label, offset+1, end, len(filtered))
+	for _, item := range page {
+		rowsHTML = append(rowsHTML, fmt.Sprintf("<tr><td><b>%s</b></td><td>%d</td><td>%s</td></tr>",
+			html.EscapeString(item.Title), item.FileCount, humanBytes(item.Size)))
+		legacy += fmt.Sprintf("\n• <b>%s</b> — %d файл(ов), %s", html.EscapeString(item.Title), item.FileCount, humanBytes(item.Size))
+	}
+	rich := fmt.Sprintf("<h1>%s</h1><p>Показано %d–%d из %d</p><table><thead><tr><th>Название</th><th>Файлы</th><th>Объём</th></tr></thead><tbody>%s</tbody></table>", label, offset+1, end, len(filtered), strings.Join(rowsHTML, ""))
+	keyboardRows := make([][]InlineKeyboardButton, 0, 3)
+	nav := make([]InlineKeyboardButton, 0, 2)
+	if offset > 0 {
+		nav = append(nav, InlineKeyboardButton{Text: "← Назад", CallbackData: fmt.Sprintf("lib:%s:%d", category, max(0, offset-libraryPageSize))})
+	}
+	if end < len(filtered) {
+		nav = append(nav, InlineKeyboardButton{Text: "Дальше →", CallbackData: fmt.Sprintf("lib:%s:%d", category, end)})
+	}
+	if len(nav) > 0 {
+		keyboardRows = append(keyboardRows, nav)
+	}
+	keyboardRows = append(keyboardRows,
+		[]InlineKeyboardButton{{Text: "← Разделы", CallbackData: "lib"}},
+		[]InlineKeyboardButton{{Text: "🏠 Меню", CallbackData: "menu:home"}},
+	)
+	_ = b.api.sendRichMessage(ctx, chatID, rich, legacy, InlineKeyboardMarkup{Rows: keyboardRows})
 }
 
 func (b *Bot) authorized(ctx context.Context, userID, chatID int64) bool {
