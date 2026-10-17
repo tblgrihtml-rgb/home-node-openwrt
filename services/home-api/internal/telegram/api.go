@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,7 +25,10 @@ type apiClient struct {
 	http              *http.Client
 	macFilesPrefix    string
 	routerFilesPrefix string
+	richMessageMode   atomic.Int32
 }
+
+var errRichMessagesUnsupported = errors.New("Telegram Bot API does not support Rich Messages")
 
 type apiResponse struct {
 	OK          bool            `json:"ok"`
@@ -136,11 +140,20 @@ func (c *apiClient) call(ctx context.Context, method string, payload any, target
 		return errors.New("Telegram API недоступен")
 	}
 	defer resp.Body.Close()
+	if method == "sendRichMessage" && resp.StatusCode == http.StatusNotFound {
+		return errRichMessagesUnsupported
+	}
 	var result apiResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&result); err != nil {
 		return errors.New("Telegram вернул некорректный ответ")
 	}
 	if resp.StatusCode != http.StatusOK || !result.OK {
+		if method == "sendRichMessage" && resp.StatusCode == http.StatusBadRequest {
+			description := strings.ToLower(result.Description)
+			if strings.Contains(description, "method") && (strings.Contains(description, "not found") || strings.Contains(description, "unsupported") || strings.Contains(description, "unknown")) {
+				return errRichMessagesUnsupported
+			}
+		}
 		if result.Description == "" {
 			result.Description = fmt.Sprintf("HTTP %d", resp.StatusCode)
 		}
@@ -155,6 +168,22 @@ func (c *apiClient) call(ctx context.Context, method string, payload any, target
 }
 
 func (c *apiClient) sendMessage(ctx context.Context, chatID int64, text string, keyboard InlineKeyboardMarkup) error {
+	if c.richMessageMode.Load() >= 0 {
+		payload := map[string]any{
+			"chat_id":      chatID,
+			"rich_message": map[string]string{"html": text},
+		}
+		if len(keyboard.Rows) > 0 {
+			payload["reply_markup"] = keyboard
+		}
+		if err := c.call(ctx, "sendRichMessage", payload, nil); err == nil {
+			c.richMessageMode.Store(1)
+			return nil
+		} else if !errors.Is(err, errRichMessagesUnsupported) {
+			return err
+		}
+		c.richMessageMode.Store(-1)
+	}
 	payload := map[string]any{
 		"chat_id":                  chatID,
 		"text":                     text,
