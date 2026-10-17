@@ -862,7 +862,7 @@ func (b *Bot) showLibrary(ctx context.Context, chatID int64) {
 		_ = b.api.sendMessage(ctx, chatID, "🎞 Медиатека пока пуста.", b.mainKeyboard())
 		return
 	}
-	lines := []string{"🎞 <b>Медиатека</b>"}
+	rowsHTML := make([]string, 0, min(len(items), 12))
 	for i, item := range items {
 		if i >= 12 {
 			break
@@ -873,10 +873,10 @@ func (b *Bot) showLibrary(ctx context.Context, chatID int64) {
 		} else if item.Category == "music" {
 			category = "Музыка"
 		}
-		lines = append(lines, fmt.Sprintf("<li><b>%s</b> — %s, %d файл(ов), %s</li>",
+		rowsHTML = append(rowsHTML, fmt.Sprintf("<tr><td><b>%s</b></td><td>%s</td><td>%d</td><td>%s</td></tr>",
 			html.EscapeString(item.Title), category, item.FileCount, humanBytes(item.Size)))
 	}
-	rich := "<h1>🎞 Медиатека</h1><p>Ваши файлы на домашнем диске</p><ul>" + strings.Join(lines[1:], "") + "</ul>"
+	rich := "<h1>🎞 Медиатека</h1><p>Ваши файлы на домашнем диске</p><table><thead><tr><th>Название</th><th>Тип</th><th>Файлы</th><th>Объём</th></tr></thead><tbody>" + strings.Join(rowsHTML, "") + "</tbody></table>"
 	legacy := "🎞 <b>Медиатека</b>\n"
 	for _, item := range items[:min(len(items), 12)] {
 		category := "Фильм"
