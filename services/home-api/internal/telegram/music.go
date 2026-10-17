@@ -320,7 +320,8 @@ func (b *Bot) sendMusicTrack(ctx context.Context, chatID, id int64, download boo
 	if download {
 		err = b.api.sendStoredFile(ctx, chatID, "sendDocument", "document", path, item.Artist+" — "+item.Title)
 	} else if item.FileKind == "audio" {
-		err = b.api.call(ctx, "sendAudio", map[string]any{"chat_id": chatID, "audio": item.FileID, "performer": item.Artist, "title": item.Title}, nil)
+		payload := map[string]any{"chat_id": chatID, "audio": item.FileID, "performer": item.Artist, "title": item.Title}
+		err = b.api.sendAndReplace(ctx, "sendAudio", payload, &Message{})
 	} else if ext := strings.ToLower(filepath.Ext(path)); ext == ".mp3" || ext == ".m4a" {
 		err = b.api.sendStoredFile(ctx, chatID, "sendAudio", "audio", path, item.Artist+" — "+item.Title)
 	} else {

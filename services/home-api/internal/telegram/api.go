@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -26,6 +27,13 @@ type apiClient struct {
 	macFilesPrefix    string
 	routerFilesPrefix string
 	richMessageMode   atomic.Int32
+	sentMessagesMu    sync.Mutex
+	sentMessages      map[int64][]trackedMessage
+}
+
+type trackedMessage struct {
+	id     int64
+	sentAt time.Time
 }
 
 var errRichMessagesUnsupported = errors.New("Telegram Bot API does not support Rich Messages")
@@ -115,6 +123,7 @@ func newAPIClient(baseURL, token, bindAddress, macFilesPrefix, routerFilesPrefix
 		http:              &http.Client{Timeout: 40 * time.Second, Transport: transport},
 		macFilesPrefix:    macFilesPrefix,
 		routerFilesPrefix: routerFilesPrefix,
+		sentMessages:      make(map[int64][]trackedMessage),
 	}
 }
 
@@ -196,7 +205,7 @@ func (c *apiClient) sendMessageWithRichFallbackTracked(ctx context.Context, chat
 			payload["reply_markup"] = keyboard
 		}
 		var message Message
-		if err := c.call(ctx, "sendRichMessage", payload, &message); err == nil {
+		if err := c.sendAndReplace(ctx, "sendRichMessage", payload, &message); err == nil {
 			c.richMessageMode.Store(1)
 			return message.ID, nil
 		} else if !errors.Is(err, errRichMessagesUnsupported) {
@@ -214,7 +223,7 @@ func (c *apiClient) sendMessageWithRichFallbackTracked(ctx context.Context, chat
 		payload["reply_markup"] = keyboard
 	}
 	var message Message
-	if err := c.call(ctx, "sendMessage", payload, &message); err != nil {
+	if err := c.sendAndReplace(ctx, "sendMessage", payload, &message); err != nil {
 		return 0, err
 	}
 	return message.ID, nil
@@ -222,6 +231,51 @@ func (c *apiClient) sendMessageWithRichFallbackTracked(ctx context.Context, chat
 
 func (c *apiClient) deleteMessage(ctx context.Context, chatID, messageID int64) error {
 	return c.call(ctx, "deleteMessage", map[string]any{"chat_id": chatID, "message_id": messageID}, nil)
+}
+
+func (c *apiClient) sendAndReplace(ctx context.Context, method string, payload map[string]any, message *Message) error {
+	chatID, ok := chatIDFromPayload(payload["chat_id"])
+	if !ok {
+		return errors.New("не удалось определить чат для отправки Telegram-сообщения")
+	}
+	c.sentMessagesMu.Lock()
+	defer c.sentMessagesMu.Unlock()
+	if err := c.call(ctx, method, payload, message); err != nil {
+		return err
+	}
+	c.replaceSentMessagesLocked(ctx, chatID, message.ID)
+	return nil
+}
+
+func chatIDFromPayload(value any) (int64, bool) {
+	switch value := value.(type) {
+	case int64:
+		return value, value != 0
+	case int:
+		return int64(value), value != 0
+	case json.Number:
+		id, err := value.Int64()
+		return id, err == nil && id != 0
+	default:
+		return 0, false
+	}
+}
+
+func (c *apiClient) replaceSentMessagesLocked(ctx context.Context, chatID, newMessageID int64) {
+	now := time.Now()
+	remaining := make([]trackedMessage, 0, 1)
+	for _, old := range c.sentMessages[chatID] {
+		if old.id == newMessageID || now.Sub(old.sentAt) >= 48*time.Hour {
+			continue
+		}
+		if err := c.deleteMessage(ctx, chatID, old.id); err != nil {
+			remaining = append(remaining, old)
+		}
+	}
+	if newMessageID > 0 {
+		remaining = append(remaining, trackedMessage{id: newMessageID, sentAt: now})
+	}
+	c.sentMessages[chatID] = remaining
 }
 
 func (c *apiClient) answerCallback(ctx context.Context, id, text string) {
@@ -375,6 +429,8 @@ func (c *apiClient) sendStoredFile(ctx context.Context, chatID int64, method, fi
 		timeout = 30 * time.Minute
 	}
 	client := &http.Client{Timeout: timeout, Transport: c.http.Transport}
+	c.sentMessagesMu.Lock()
+	defer c.sentMessagesMu.Unlock()
 	resp, err := client.Do(req)
 	if err != nil {
 		_ = reader.Close()
@@ -388,5 +444,12 @@ func (c *apiClient) sendStoredFile(ctx context.Context, chatID int64, method, fi
 	if resp.StatusCode != http.StatusOK || !result.OK {
 		return fmt.Errorf("Telegram отклонил файл: %s", result.Description)
 	}
+	var message Message
+	if len(result.Result) > 0 {
+		if err := json.Unmarshal(result.Result, &message); err != nil {
+			return errors.New("не удалось прочитать ответ Telegram после отправки файла")
+		}
+	}
+	c.replaceSentMessagesLocked(ctx, chatID, message.ID)
 	return nil
 }

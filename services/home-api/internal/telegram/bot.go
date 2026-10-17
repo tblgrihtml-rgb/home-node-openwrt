@@ -62,14 +62,13 @@ type Bot struct {
 	pairingAttempts int
 	awaitingSearch  bool
 	titleCache      map[string]string
-	libraryMessages map[int64]int64
 }
 
 func New(cfg Config, database *store.Store, logger *slog.Logger) *Bot {
 	return &Bot{
 		cfg: cfg, api: newAPIClient(cfg.APIBaseURL, cfg.Token, cfg.BindAddress, cfg.MacFilesPrefix, cfg.RouterFilesPrefix),
 		local: newLocalClient(cfg.InternalURL, cfg.APIUser, cfg.APIPassword),
-		store: database, logger: logger, titleCache: make(map[string]string), libraryMessages: make(map[int64]int64),
+		store: database, logger: logger, titleCache: make(map[string]string),
 	}
 }
 
@@ -956,21 +955,8 @@ func (b *Bot) showLibraryCategory(ctx context.Context, chatID int64, category st
 }
 
 func (b *Bot) sendLibraryMessage(ctx context.Context, chatID int64, richHTML, legacyHTML string, keyboard InlineKeyboardMarkup) {
-	messageID, err := b.api.sendRichMessageTracked(ctx, chatID, richHTML, legacyHTML, keyboard)
-	if err != nil {
+	if err := b.api.sendRichMessage(ctx, chatID, richHTML, legacyHTML, keyboard); err != nil {
 		b.logger.Warn("send Telegram library message", "error", err)
-		return
-	}
-	b.mu.Lock()
-	previousID := b.libraryMessages[chatID]
-	if messageID > 0 {
-		b.libraryMessages[chatID] = messageID
-	}
-	b.mu.Unlock()
-	if previousID > 0 && previousID != messageID {
-		if err := b.api.deleteMessage(ctx, chatID, previousID); err != nil {
-			b.logger.Debug("delete previous Telegram library message", "error", err)
-		}
 	}
 }
 
