@@ -126,6 +126,21 @@ func (b *Bot) SendTestMessage(ctx context.Context) error {
 		"✅ <b>Home Node на связи</b>\nБот подключён и готов к работе. Можно искать медиа, открывать медиатеку и управлять загрузками.", InlineKeyboardMarkup{})
 }
 
+func (b *Bot) SendReport(ctx context.Context, message string) error {
+	owner, paired, err := b.store.TelegramOwner(ctx)
+	if err != nil {
+		return err
+	}
+	if !paired {
+		return errors.New("Telegram-владелец ещё не привязан")
+	}
+	message = strings.TrimSpace(message)
+	if message == "" || len([]rune(message)) > 3000 {
+		return errors.New("текст отчёта должен содержать от 1 до 3000 символов")
+	}
+	return b.api.sendMessage(ctx, owner.ChatID, "📋 <b>Home Node — отчёт</b>\n\n"+html.EscapeString(message), InlineKeyboardMarkup{})
+}
+
 func (b *Bot) Run(ctx context.Context) {
 	if b.cfg.Token == "" {
 		b.logger.Info("Telegram bot disabled: token is not configured")
@@ -208,6 +223,15 @@ func (b *Bot) Run(ctx context.Context) {
 
 func (b *Bot) watchAnimeEpisodes(ctx context.Context) {
 	check := func() {
+		enabled, err := b.store.TelegramAnimeWatcherEnabled(ctx)
+		if err != nil {
+			b.logger.Warn("load anime episode watcher setting", "error", err)
+			return
+		}
+		if !enabled {
+			b.logger.Debug("anime episode watcher is disabled")
+			return
+		}
 		items, err := b.local.library(ctx)
 		if err != nil {
 			b.logger.Warn("load library for anime episode updates", "error", err)
@@ -249,24 +273,66 @@ func (b *Bot) watchAnimeEpisodes(ctx context.Context) {
 				}
 				continue
 			}
-			if latest.Ordinal <= previous.Ordinal {
-				if latest.Ordinal == previous.Ordinal && latest.ID != previous.EpisodeID && current.EpisodeID != "" {
-					_ = b.store.SetTelegramAnimeEpisode(ctx, current)
-				}
+			retryMissingEpisode := false
+			if latest.Ordinal < previous.Ordinal {
 				continue
+			}
+			if latest.Ordinal == previous.Ordinal {
+				present, filenamesUnderstandable := episodeFilePresent(item.Files, latest.Ordinal)
+				if present {
+					if latest.ID != previous.EpisodeID {
+						current.TorrentID, current.TorrentHash = previous.TorrentID, previous.TorrentHash
+						_ = b.store.SetTelegramAnimeEpisode(ctx, current)
+					}
+					continue
+				}
+				if !filenamesUnderstandable {
+					continue
+				}
+				if previous.TorrentHash != "" {
+					downloads, err := b.local.downloads(ctx)
+					if err != nil {
+						b.logger.Warn("check exact anime torrent before retry", "release_id", item.ReleaseID, "error", err)
+						continue
+					}
+					if activeTorrentWithHash(downloads, previous.TorrentHash) {
+						continue
+					}
+				}
+				retryMissingEpisode = true
 			}
 			torrents, err := b.local.animeTorrents(ctx, item.ReleaseID)
 			if err != nil {
 				b.logger.Warn("load torrents for new anime episode", "release_id", item.ReleaseID, "error", err)
 				continue
 			}
-			torrent, ok := selectAnimeTorrent(torrents, latest.Ordinal)
-			if !ok {
+			var torrent aniliberty.Torrent
+			var torrentOK bool
+			if retryMissingEpisode && previous.TorrentHash != "" {
+				torrent, torrentOK = selectAnimeTorrentByHash(torrents, latest.Ordinal, previous.TorrentHash)
+				if !torrentOK {
+					b.logger.Info("previous anime torrent is no longer listed; no substitute selected", "release_id", item.ReleaseID, "ordinal", latest.Ordinal, "torrent_hash", previous.TorrentHash)
+					continue
+				}
+			} else {
+				torrent, torrentOK = selectAnimeTorrent(torrents, latest.Ordinal)
+			}
+			if !torrentOK {
 				b.logger.Info("new anime episode has no usable torrent yet", "release_id", item.ReleaseID, "ordinal", latest.Ordinal)
 				continue
 			}
-			if err := b.local.downloadAnime(ctx, item.ReleaseID, torrent.ID, item.Title); err != nil {
-				b.logger.Warn("queue new anime episode", "release_id", item.ReleaseID, "torrent_id", torrent.ID, "error", err)
+			hash, ok := aniliberty.MagnetInfoHash(torrent.Magnet)
+			if !ok {
+				b.logger.Warn("skip anime torrent without a valid infohash", "release_id", item.ReleaseID, "torrent_id", torrent.ID)
+				continue
+			}
+			current.TorrentID, current.TorrentHash = torrent.ID, hash
+			if err := b.store.SetTelegramAnimeEpisode(ctx, current); err != nil {
+				b.logger.Warn("pin selected anime torrent before queueing", "release_id", item.ReleaseID, "torrent_hash", hash, "error", err)
+				continue
+			}
+			if err := b.local.downloadAnime(ctx, item.ReleaseID, torrent.ID, item.Title, hash); err != nil {
+				b.logger.Warn("queue exact anime torrent", "release_id", item.ReleaseID, "torrent_id", torrent.ID, "torrent_hash", hash, "error", err)
 				continue
 			}
 			if err := b.store.SetTelegramAnimeEpisode(ctx, current); err != nil {
@@ -321,26 +387,98 @@ func latestEpisode(episodes []aniliberty.Episode) (aniliberty.Episode, bool) {
 }
 
 var torrentEpisodeRange = regexp.MustCompile(`\[(\d+(?:\.\d+)?)(?:\s*-\s*(\d+(?:\.\d+)?))?\]\s*$`)
+var mediaEpisodeNumber = regexp.MustCompile(`\[(\d+(?:\.\d+)?)\]`)
+
+func episodeFilePresent(files []libraryFile, ordinal float64) (bool, bool) {
+	understood := false
+	for _, file := range files {
+		match := mediaEpisodeNumber.FindStringSubmatch(file.Name)
+		if len(match) != 2 {
+			continue
+		}
+		number, err := strconv.ParseFloat(match[1], 64)
+		if err != nil {
+			continue
+		}
+		understood = true
+		if number == ordinal {
+			return true, true
+		}
+	}
+	return false, understood
+}
+
+func activeTorrentWithHash(downloads []transmission.Torrent, expectedHash string) bool {
+	expectedHash, ok := aniliberty.NormalizeInfoHash(expectedHash)
+	if !ok {
+		return false
+	}
+	for _, download := range downloads {
+		hash, valid := aniliberty.NormalizeInfoHash(download.Hash)
+		if valid && hash == expectedHash && download.PercentDone < 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func selectAnimeTorrentByHash(torrents []aniliberty.Torrent, episode float64, expectedHash string) (aniliberty.Torrent, bool) {
+	expectedHash, ok := aniliberty.NormalizeInfoHash(expectedHash)
+	if !ok {
+		return aniliberty.Torrent{}, false
+	}
+	for _, torrent := range torrents {
+		hash, valid := aniliberty.MagnetInfoHash(torrent.Magnet)
+		if torrent.ID <= 0 || !valid || hash != expectedHash || !torrentIncludesEpisode(torrent.Label, episode) {
+			continue
+		}
+		if torrent.Hash != "" {
+			apiHash, valid := aniliberty.NormalizeInfoHash(torrent.Hash)
+			if !valid || apiHash != expectedHash {
+				continue
+			}
+		}
+		return torrent, true
+	}
+	return aniliberty.Torrent{}, false
+}
 
 func selectAnimeTorrent(torrents []aniliberty.Torrent, episode float64) (aniliberty.Torrent, bool) {
 	bestRank, bestSeeders := -1, -1
 	var best aniliberty.Torrent
 	for _, torrent := range torrents {
-		if torrent.ID <= 0 || !strings.HasPrefix(torrent.Magnet, "magnet:?") || !torrentIncludesEpisode(torrent.Label, episode) {
+		magnetHash, validHash := aniliberty.MagnetInfoHash(torrent.Magnet)
+		if torrent.ID <= 0 || !validHash || !torrentIncludesEpisode(torrent.Label, episode) {
 			continue
 		}
-		quality := strings.ToLower(torrent.Quality.Value + " " + torrent.Quality.Description)
+		if torrent.Hash != "" {
+			apiHash, validAPIHash := aniliberty.NormalizeInfoHash(torrent.Hash)
+			if !validAPIHash || apiHash != magnetHash {
+				continue
+			}
+		}
+		if !strings.HasPrefix(torrent.Magnet, "magnet:?") {
+			continue
+		}
+		quality := strings.ToLower(torrent.Quality.Value + " " + torrent.Quality.Description + " " + torrent.Codec.Value + " " + torrent.Codec.Label)
 		rank := 0
 		switch {
+		case strings.Contains(quality, "1080") && (strings.Contains(quality, "hevc") || strings.Contains(quality, "x265") || strings.Contains(quality, "h.265")):
+			rank = 4
+		case strings.Contains(quality, "1080") && strings.Contains(quality, "av1"):
+			rank = 5
 		case strings.Contains(quality, "1080"):
 			rank = 3
-		case strings.Contains(quality, "720"):
+		case strings.Contains(quality, "720") && (strings.Contains(quality, "hevc") || strings.Contains(quality, "x265") || strings.Contains(quality, "h.265")):
 			rank = 2
-		case strings.Contains(quality, "480"):
+		case strings.Contains(quality, "720"):
 			rank = 1
+		case strings.Contains(quality, "480"):
+			rank = 0
 		}
-		if rank > bestRank || (rank == bestRank && torrent.Seeders > bestSeeders) ||
-			(rank == bestRank && torrent.Seeders == bestSeeders && torrent.Size > 0 && (best.Size == 0 || torrent.Size < best.Size)) {
+		if rank > bestRank ||
+			(rank == bestRank && torrent.Size > 0 && (best.Size == 0 || torrent.Size < best.Size)) ||
+			(rank == bestRank && (torrent.Size == 0 || best.Size == 0 || torrent.Size == best.Size) && torrent.Seeders > bestSeeders) {
 			best, bestRank, bestSeeders = torrent, rank, torrent.Seeders
 		}
 	}
@@ -763,7 +901,7 @@ func (b *Bot) downloadAnime(ctx context.Context, chatID, releaseID, torrentID in
 	if title == "" {
 		title = "Аниме " + strconv.FormatInt(releaseID, 10)
 	}
-	if err := b.local.downloadAnime(ctx, releaseID, torrentID, title); err != nil {
+	if err := b.local.downloadAnime(ctx, releaseID, torrentID, title, ""); err != nil {
 		b.sendError(ctx, chatID, err)
 		return
 	}

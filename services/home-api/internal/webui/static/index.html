@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest?v=20260930-5">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png?v=20260930-5">
   <script src="/theme.js?v=20260930-5"></script>
-  <link rel="stylesheet" href="/styles.css?v=20261018-2">
+  <link rel="stylesheet" href="/styles.css?v=20261019-1">
 </head>
 <body>
   <div class="app-shell">
@@ -178,6 +178,18 @@
           <div><p class="eyebrow">Удалённое управление</p><h1>Telegram</h1><p class="lead">Поиск, медиатека и загрузки прямо в личном чате.</p></div>
           <button id="refresh-telegram" class="icon-button" title="Обновить"><img src="/icons/refresh.svg" alt="Обновить"></button>
         </div>
+        <section class="content-section integration-card anime-watcher-setting" aria-labelledby="anime-watcher-title">
+          <div class="watcher-setting-copy">
+            <p class="eyebrow">Автоматизация</p>
+            <h2 id="anime-watcher-title">Новые серии аниме</h2>
+            <p class="lead">Раз в сутки проверять сохранённые тайтлы, добавлять новую одиночную серию и присылать уведомление. Перед добавлением хеш торрента сверяется повторно.</p>
+          </div>
+          <label class="setting-toggle" for="anime-watcher-toggle">
+            <input id="anime-watcher-toggle" type="checkbox" checked>
+            <span id="anime-watcher-state">Включено</span>
+          </label>
+          <p id="anime-watcher-error" class="setting-error" role="status" hidden></p>
+        </section>
         <div id="telegram-card" class="integration-card">
           <div class="empty-state compact"><img src="/icons/bot.svg" alt=""><strong>Проверяем подключение…</strong></div>
         </div>
@@ -252,6 +264,6 @@
     </div>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=20261018-2" defer></script>
+  <script src="/app.js?v=20261019-1" defer></script>
 </body>
 </html>

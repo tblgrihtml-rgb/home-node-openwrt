@@ -25,19 +25,19 @@ func TestLatestEpisodeUsesHighestOrdinal(t *testing.T) {
 
 func TestSelectAnimeTorrentPrefers1080pAndActiveSeeders(t *testing.T) {
 	torrents := []aniliberty.Torrent{
-		{ID: 1, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:one", Seeders: 200, Quality: struct {
+		{ID: 1, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111", Seeders: 200, Quality: struct {
 			Value       string `json:"value"`
 			Description string `json:"description"`
 		}{Value: "720p", Description: "720p"}},
-		{ID: 2, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:two", Seeders: 10, Quality: struct {
+		{ID: 2, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222", Seeders: 10, Quality: struct {
 			Value       string `json:"value"`
 			Description string `json:"description"`
 		}{Value: "1080p", Description: "1080p"}},
-		{ID: 3, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:three", Seeders: 50, Size: 100, Quality: struct {
+		{ID: 3, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:3333333333333333333333333333333333333333", Seeders: 50, Size: 100, Quality: struct {
 			Value       string `json:"value"`
 			Description string `json:"description"`
 		}{Value: "1080p", Description: "1080p"}},
-		{ID: 4, Label: "Series [1-3]", Magnet: "magnet:?xt=urn:btih:pack", Seeders: 999, Quality: struct {
+		{ID: 4, Label: "Series [1-3]", Magnet: "magnet:?xt=urn:btih:4444444444444444444444444444444444444444", Seeders: 999, Quality: struct {
 			Value       string `json:"value"`
 			Description string `json:"description"`
 		}{Value: "1080p", Description: "1080p"}},
@@ -55,6 +55,57 @@ func TestSelectAnimeTorrentPrefers1080pAndActiveSeeders(t *testing.T) {
 	}
 	if torrentIncludesEpisode("Series [1-3]", 3) {
 		t.Fatal("season pack must not be selected for automatic single-episode updates")
+	}
+}
+
+func TestSelectAnimeTorrentRejectsMismatchedAPIHash(t *testing.T) {
+	torrent := aniliberty.Torrent{ID: 10, Hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+	if _, ok := selectAnimeTorrent([]aniliberty.Torrent{torrent}, 3); ok {
+		t.Fatal("torrent whose API hash differs from its magnet must be rejected")
+	}
+}
+
+func TestSelectAnimeTorrentPrefersEfficientSmallerEncodeAtSameResolution(t *testing.T) {
+	makeTorrent := func(id int64, hash, codec string, size int64) aniliberty.Torrent {
+		item := aniliberty.Torrent{ID: id, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:" + hash, Size: size}
+		item.Quality.Value = "1080p"
+		item.Codec.Value = codec
+		return item
+	}
+	torrents := []aniliberty.Torrent{
+		makeTorrent(1, "1111111111111111111111111111111111111111", "H264", 1_500_000_000),
+		makeTorrent(2, "2222222222222222222222222222222222222222", "HEVC", 235_000_000),
+	}
+	got, ok := selectAnimeTorrent(torrents, 3)
+	if !ok || got.ID != 2 {
+		t.Fatalf("selected torrent = %#v, %v; want the compact HEVC encode", got, ok)
+	}
+}
+
+func TestPinnedAnimeTorrentUsesExactHashInsteadOfAnotherCandidate(t *testing.T) {
+	torrents := []aniliberty.Torrent{
+		{ID: 10, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		{ID: 11, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+	}
+	got, ok := selectAnimeTorrentByHash(torrents, 3, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	if !ok || got.ID != 11 {
+		t.Fatalf("pinned torrent = %#v, %v", got, ok)
+	}
+	if _, ok := selectAnimeTorrentByHash(torrents, 3, "cccccccccccccccccccccccccccccccccccccccc"); ok {
+		t.Fatal("must not fall back to a different torrent hash")
+	}
+}
+
+func TestEpisodeFilePresentOnlyRetriesWhenEpisodeFilenameIsKnown(t *testing.T) {
+	files := []libraryFile{{Name: "Show_[01].mkv"}, {Name: "Show_[02].mkv"}}
+	if present, known := episodeFilePresent(files, 2); !present || !known {
+		t.Fatalf("existing episode detection = %v, %v", present, known)
+	}
+	if present, known := episodeFilePresent(files, 3); present || !known {
+		t.Fatalf("missing episode detection = %v, %v", present, known)
+	}
+	if present, known := episodeFilePresent([]libraryFile{{Name: "episode-three.mkv"}}, 3); present || known {
+		t.Fatalf("unrecognized filenames should not trigger retry = %v, %v", present, known)
 	}
 }
 

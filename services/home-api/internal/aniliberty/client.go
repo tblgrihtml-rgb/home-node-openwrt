@@ -2,6 +2,8 @@ package aniliberty
 
 import (
 	"context"
+	"encoding/base32"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -109,6 +111,41 @@ type Torrent struct {
 		Value string `json:"value"`
 		Label string `json:"label"`
 	} `json:"codec"`
+}
+
+// MagnetInfoHash extracts and normalizes a BitTorrent v1 infohash from a magnet URI.
+// Both hexadecimal and base32 encodings are accepted; the result is lowercase hex.
+func MagnetInfoHash(magnet string) (string, bool) {
+	parsed, err := url.Parse(magnet)
+	if err != nil || parsed.Scheme != "magnet" {
+		return "", false
+	}
+	for _, topic := range parsed.Query()["xt"] {
+		const prefix = "urn:btih:"
+		index := strings.LastIndex(strings.ToLower(topic), prefix)
+		if index < 0 {
+			continue
+		}
+		raw := topic[index+len(prefix):]
+		if decoded, err := hex.DecodeString(raw); err == nil && len(decoded) == 20 {
+			return hex.EncodeToString(decoded), true
+		}
+		if decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(raw)); err == nil && len(decoded) == 20 {
+			return hex.EncodeToString(decoded), true
+		}
+	}
+	return "", false
+}
+
+func NormalizeInfoHash(hash string) (string, bool) {
+	if decoded, err := hex.DecodeString(strings.TrimSpace(hash)); err == nil && len(decoded) == 20 {
+		return hex.EncodeToString(decoded), true
+	}
+	decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(strings.TrimSpace(hash)))
+	if err != nil || len(decoded) != 20 {
+		return "", false
+	}
+	return hex.EncodeToString(decoded), true
 }
 
 func New(baseURL string, timeout time.Duration, bindAddress ...string) *Client {

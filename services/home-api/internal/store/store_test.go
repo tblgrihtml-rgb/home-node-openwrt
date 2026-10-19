@@ -49,6 +49,73 @@ func TestTelegramState(t *testing.T) {
 	}
 }
 
+func TestAnimeWatcherSettingDefaultsEnabledAndPersists(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.db.Close()
+	ctx := context.Background()
+	enabled, err := database.TelegramAnimeWatcherEnabled(ctx)
+	if err != nil || !enabled {
+		t.Fatalf("default watcher state = %v, %v; want enabled", enabled, err)
+	}
+	if err := database.SetTelegramAnimeWatcherEnabled(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	enabled, err = database.TelegramAnimeWatcherEnabled(ctx)
+	if err != nil || enabled {
+		t.Fatalf("saved watcher state = %v, %v; want disabled", enabled, err)
+	}
+}
+
+func TestAnimeEpisodeStoresSelectedTorrentIdentity(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.db.Close()
+	ctx := context.Background()
+	want := TelegramAnimeEpisodeState{ReleaseID: 12, EpisodeID: "ep3", Ordinal: 3, Name: "Третья", TorrentID: 54, TorrentHash: "0123456789abcdef0123456789abcdef01234567"}
+	if err := database.SetTelegramAnimeEpisode(ctx, want); err != nil {
+		t.Fatal(err)
+	}
+	got, ok, err := database.TelegramAnimeEpisode(ctx, want.ReleaseID)
+	if err != nil || !ok || got.TorrentID != want.TorrentID || got.TorrentHash != want.TorrentHash {
+		t.Fatalf("saved torrent identity = %#v, %v, %v", got, ok, err)
+	}
+}
+
+func TestAnimeEpisodeIdentityMigrationIsAdditive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	legacy, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacy.Exec(`CREATE TABLE telegram_anime_episode_state (
+		release_id INTEGER PRIMARY KEY, episode_id TEXT NOT NULL DEFAULT '',
+		ordinal REAL NOT NULL DEFAULT 0, name TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL
+	)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacy.Exec(`INSERT INTO telegram_anime_episode_state(release_id, episode_id, ordinal, name, updated_at) VALUES(1, 'ep1', 1, 'Первая', 'now')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatal(err)
+	}
+	database, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	state, ok, err := database.TelegramAnimeEpisode(context.Background(), 1)
+	if err != nil || !ok || state.EpisodeID != "ep1" || state.TorrentHash != "" {
+		t.Fatalf("legacy state after additive migration = %#v, %v, %v", state, ok, err)
+	}
+}
+
 func TestTelegramDownloadStateMigratesErrorCode(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	legacy, err := sql.Open("sqlite", path)

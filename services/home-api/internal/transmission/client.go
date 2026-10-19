@@ -24,6 +24,7 @@ type Client struct {
 
 type Torrent struct {
 	ID             int64   `json:"id"`
+	Hash           string  `json:"hashString"`
 	Name           string  `json:"name"`
 	Status         int     `json:"status"`
 	Error          int     `json:"error"`
@@ -88,7 +89,7 @@ func (c *Client) List(ctx context.Context) ([]Torrent, error) {
 	var result struct {
 		Torrents []Torrent `json:"torrents"`
 	}
-	fields := []string{"id", "name", "status", "error", "percentDone", "rateDownload", "rateUpload", "eta", "downloadDir", "errorString", "peersConnected", "isStalled", "totalSize", "leftUntilDone", "addedDate", "uploadedEver"}
+	fields := []string{"id", "name", "hashString", "status", "error", "percentDone", "rateDownload", "rateUpload", "eta", "downloadDir", "errorString", "peersConnected", "isStalled", "totalSize", "leftUntilDone", "addedDate", "uploadedEver"}
 	if err := c.call(ctx, "torrent-get", map[string]any{"fields": fields}, &result); err != nil {
 		return nil, err
 	}

@@ -24,12 +24,17 @@ type localClient struct {
 	http    *http.Client
 }
 
+type libraryFile struct {
+	Name string `json:"name"`
+}
+
 type libraryTitle struct {
-	Title     string `json:"title"`
-	Category  string `json:"category"`
-	FileCount int    `json:"file_count"`
-	Size      int64  `json:"size"`
-	ReleaseID int64  `json:"release_id"`
+	Title     string        `json:"title"`
+	Category  string        `json:"category"`
+	FileCount int           `json:"file_count"`
+	Size      int64         `json:"size"`
+	ReleaseID int64         `json:"release_id"`
+	Files     []libraryFile `json:"files"`
 }
 
 func newLocalClient(baseURL, user, pass string) *localClient {
@@ -99,9 +104,9 @@ func (c *localClient) animeRelease(ctx context.Context, releaseID int64) (anilib
 	return item, err
 }
 
-func (c *localClient) downloadAnime(ctx context.Context, releaseID, torrentID int64, title string) error {
+func (c *localClient) downloadAnime(ctx context.Context, releaseID, torrentID int64, title, expectedHash string) error {
 	return c.request(ctx, http.MethodPost, "/api/anime/download", map[string]any{
-		"release_id": releaseID, "torrent_id": torrentID, "title": title,
+		"release_id": releaseID, "torrent_id": torrentID, "title": title, "expected_hash": expectedHash,
 	}, nil)
 }
 

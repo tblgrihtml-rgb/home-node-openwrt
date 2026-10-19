@@ -88,9 +88,12 @@ func New(cfg config.Config, anime *aniliberty.Client, tracker *rutracker.Client,
 	mux.Handle("GET /api/tracker/search", s.auth(http.HandlerFunc(s.trackerSearch)))
 	mux.Handle("POST /api/tracker/download", s.auth(s.mutation(http.HandlerFunc(s.trackerDownload))))
 	mux.Handle("GET /api/telegram/status", s.auth(http.HandlerFunc(s.telegramStatus)))
+	mux.Handle("GET /api/settings/anime-watcher", s.auth(http.HandlerFunc(s.animeWatcherSetting)))
+	mux.Handle("PUT /api/settings/anime-watcher", s.auth(s.mutation(http.HandlerFunc(s.animeWatcherSetting))))
 	mux.Handle("POST /api/telegram/pairing", s.auth(s.mutation(http.HandlerFunc(s.telegramPairing))))
 	mux.Handle("DELETE /api/telegram/pairing", s.auth(s.mutation(http.HandlerFunc(s.telegramUnpair))))
 	mux.Handle("POST /api/telegram/test", s.auth(s.mutation(http.HandlerFunc(s.telegramTest))))
+	mux.Handle("POST /api/telegram/report", s.auth(s.mutation(http.HandlerFunc(s.telegramReport))))
 
 	staticFS, err := fs.Sub(webui.Files, "static")
 	if err != nil {
@@ -335,11 +338,16 @@ func (s *Server) animeRelease(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) animeDownload(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		ReleaseID int64  `json:"release_id"`
-		TorrentID int64  `json:"torrent_id"`
-		Title     string `json:"title"`
+		ReleaseID    int64  `json:"release_id"`
+		TorrentID    int64  `json:"torrent_id"`
+		Title        string `json:"title"`
+		ExpectedHash string `json:"expected_hash"`
 	}
 	if !decodeJSON(w, r, &input) {
+		return
+	}
+	if input.ReleaseID <= 0 || input.TorrentID <= 0 {
+		writeError(w, http.StatusBadRequest, "Некорректные данные торрента")
 		return
 	}
 	torrents, err := s.anime.Torrents(r.Context(), input.ReleaseID)
@@ -348,13 +356,48 @@ func (s *Server) animeDownload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var selected *aniliberty.Torrent
-	for i := range torrents {
-		if torrents[i].ID == input.TorrentID {
+	if input.ExpectedHash != "" {
+		enabled, err := s.store.TelegramAnimeWatcherEnabled(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "Не удалось проверить состояние автопроверки аниме")
+			return
+		}
+		if !enabled {
+			writeError(w, http.StatusConflict, "Автопроверка новых серий выключена")
+			return
+		}
+		expectedHash, valid := aniliberty.NormalizeInfoHash(input.ExpectedHash)
+		if !valid {
+			writeError(w, http.StatusBadRequest, "Некорректный хеш выбранного торрента")
+			return
+		}
+		for i := range torrents {
+			magnetHash, ok := aniliberty.MagnetInfoHash(torrents[i].Magnet)
+			if !ok || magnetHash != expectedHash {
+				continue
+			}
+			if torrents[i].Hash != "" {
+				apiHash, valid := aniliberty.NormalizeInfoHash(torrents[i].Hash)
+				if !valid || apiHash != expectedHash {
+					continue
+				}
+			}
 			selected = &torrents[i]
 			break
 		}
+	} else {
+		for i := range torrents {
+			if torrents[i].ID == input.TorrentID {
+				selected = &torrents[i]
+				break
+			}
+		}
 	}
 	if selected == nil || selected.Magnet == "" {
+		if input.ExpectedHash != "" {
+			writeError(w, http.StatusConflict, "Выбранный торрент больше не найден в AniLiberty; другая раздача не подставлена")
+			return
+		}
 		writeError(w, http.StatusNotFound, "Торрент не найден")
 		return
 	}
@@ -363,10 +406,47 @@ func (s *Server) animeDownload(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	s.trackNewDownload(r.Context(), result)
-	s.organizeTorrent(result, input.Title, s.cfg.AnimeDownloadDir)
+	if input.ExpectedHash != "" && !s.transmissionResultMatchesHash(r.Context(), result, input.ExpectedHash) {
+		writeError(w, http.StatusBadGateway, "Transmission не подтвердил хеш выбранного торрента; автоматическая загрузка остановлена")
+		return
+	}
+	if _, duplicate := result["torrent-duplicate"]; !duplicate {
+		s.trackNewDownload(r.Context(), result)
+		s.organizeTorrent(result, input.Title, s.cfg.AnimeDownloadDir)
+	}
 	_ = s.store.Log(r.Context(), "aniliberty", "download", strconv.FormatInt(selected.ID, 10), input.Title)
 	writeJSON(w, http.StatusAccepted, result)
+}
+
+func (s *Server) transmissionResultMatchesHash(ctx context.Context, result map[string]any, expected string) bool {
+	expected, ok := aniliberty.NormalizeInfoHash(expected)
+	if !ok {
+		return false
+	}
+	id, hasID := addedTorrentID(result)
+	for _, key := range []string{"torrent-added", "torrent-duplicate"} {
+		if item, ok := result[key].(map[string]any); ok {
+			if raw, ok := item["hashString"].(string); ok && raw != "" {
+				actual, valid := aniliberty.NormalizeInfoHash(raw)
+				return valid && actual == expected
+			}
+		}
+	}
+	if !hasID {
+		return false
+	}
+	torrents, err := s.transmission.List(ctx)
+	if err != nil {
+		return false
+	}
+	for _, torrent := range torrents {
+		if torrent.ID != id {
+			continue
+		}
+		actual, valid := aniliberty.NormalizeInfoHash(torrent.Hash)
+		return valid && actual == expected
+	}
+	return false
 }
 
 func (s *Server) trackerSearch(w http.ResponseWriter, r *http.Request) {

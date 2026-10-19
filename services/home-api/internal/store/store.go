@@ -44,10 +44,12 @@ type TelegramDownloadState struct {
 }
 
 type TelegramAnimeEpisodeState struct {
-	ReleaseID int64
-	EpisodeID string
-	Ordinal   float64
-	Name      string
+	ReleaseID   int64
+	EpisodeID   string
+	Ordinal     float64
+	Name        string
+	TorrentID   int64
+	TorrentHash string
 }
 
 type TelegramMusicTrack struct {
@@ -128,6 +130,8 @@ func Open(path string) (*Store, error) {
 			episode_id TEXT NOT NULL DEFAULT '',
 			ordinal REAL NOT NULL DEFAULT 0,
 			name TEXT NOT NULL DEFAULT '',
+			torrent_id INTEGER NOT NULL DEFAULT 0,
+			torrent_hash TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL
 		);
 		CREATE TABLE IF NOT EXISTS telegram_music_tracks (
@@ -194,13 +198,45 @@ func Open(path string) (*Store, error) {
 			return nil, err
 		}
 	}
+	if err := ensureColumn(db, "telegram_anime_episode_state", "torrent_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureColumn(db, "telegram_anime_episode_state", "torrent_hash", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return &Store{db: db}, nil
+}
+
+func ensureColumn(db *sql.DB, table, column, definition string) error {
+	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return rows.Err()
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + definition)
+	return err
 }
 
 func (s *Store) TelegramAnimeEpisode(ctx context.Context, releaseID int64) (TelegramAnimeEpisodeState, bool, error) {
 	var state TelegramAnimeEpisodeState
-	err := s.db.QueryRowContext(ctx, `SELECT release_id, episode_id, ordinal, name FROM telegram_anime_episode_state WHERE release_id = ?`, releaseID).
-		Scan(&state.ReleaseID, &state.EpisodeID, &state.Ordinal, &state.Name)
+	err := s.db.QueryRowContext(ctx, `SELECT release_id, episode_id, ordinal, name, torrent_id, torrent_hash FROM telegram_anime_episode_state WHERE release_id = ?`, releaseID).
+		Scan(&state.ReleaseID, &state.EpisodeID, &state.Ordinal, &state.Name, &state.TorrentID, &state.TorrentHash)
 	if err == sql.ErrNoRows {
 		return TelegramAnimeEpisodeState{}, false, nil
 	}
@@ -209,11 +245,35 @@ func (s *Store) TelegramAnimeEpisode(ctx context.Context, releaseID int64) (Tele
 
 func (s *Store) SetTelegramAnimeEpisode(ctx context.Context, state TelegramAnimeEpisodeState) error {
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO telegram_anime_episode_state(release_id, episode_id, ordinal, name, updated_at)
-		VALUES(?,?,?,?,?)
+		INSERT INTO telegram_anime_episode_state(release_id, episode_id, ordinal, name, torrent_id, torrent_hash, updated_at)
+		VALUES(?,?,?,?,?,?,?)
 		ON CONFLICT(release_id) DO UPDATE SET
-			episode_id=excluded.episode_id, ordinal=excluded.ordinal, name=excluded.name, updated_at=excluded.updated_at`,
-		state.ReleaseID, state.EpisodeID, state.Ordinal, state.Name, time.Now().UTC().Format(time.RFC3339))
+			episode_id=excluded.episode_id, ordinal=excluded.ordinal, name=excluded.name,
+			torrent_id=excluded.torrent_id, torrent_hash=excluded.torrent_hash, updated_at=excluded.updated_at`,
+		state.ReleaseID, state.EpisodeID, state.Ordinal, state.Name, state.TorrentID, state.TorrentHash, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) TelegramAnimeWatcherEnabled(ctx context.Context) (bool, error) {
+	var value string
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM telegram_state WHERE key = 'anime_episode_watcher_enabled'`).Scan(&value)
+	if err == sql.ErrNoRows {
+		return true, nil // Preserve the existing default until the owner changes it.
+	}
+	if err != nil {
+		return false, err
+	}
+	return value == "true", nil
+}
+
+func (s *Store) SetTelegramAnimeWatcherEnabled(ctx context.Context, enabled bool) error {
+	value := "false"
+	if enabled {
+		value = "true"
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO telegram_state(key, value) VALUES('anime_episode_watcher_enabled', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, value)
 	return err
 }
 

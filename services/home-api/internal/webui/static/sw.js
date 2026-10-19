@@ -1,5 +1,5 @@
-const CACHE = 'homenode-shell-v14';
-const SHELL = ['/styles.css?v=20261018-3', '/theme.js?v=20260930-5', '/app.js?v=20261018-3'];
+const CACHE = 'homenode-shell-v15';
+const SHELL = ['/styles.css?v=20261019-1', '/theme.js?v=20260930-5', '/app.js?v=20261019-1'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)).catch(() => {}));

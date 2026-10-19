@@ -1121,6 +1121,7 @@ function renderSystemHealth(health) {
 }
 
 async function loadTelegram() {
+  void loadAnimeWatcherSetting();
   const container = $('#telegram-card');
   container.replaceChildren(emptyState('Проверяем Telegram…'));
   try {
@@ -1179,6 +1180,51 @@ async function loadTelegram() {
   } catch (error) { container.replaceChildren(emptyState('Telegram недоступен', error.message, true)); }
 }
 $('#refresh-telegram').addEventListener('click', loadTelegram);
+
+async function loadAnimeWatcherSetting() {
+  const toggle = $('#anime-watcher-toggle');
+  const label = $('#anime-watcher-state');
+  const errorNode = $('#anime-watcher-error');
+  toggle.disabled = true;
+  errorNode.hidden = true;
+  try {
+    const setting = await api('/api/settings/anime-watcher');
+    toggle.checked = setting.enabled === true;
+    label.textContent = toggle.checked ? 'Включено' : 'Выключено';
+  } catch (error) {
+    errorNode.textContent = `Не удалось загрузить настройку: ${error.message}`;
+    errorNode.hidden = false;
+  } finally {
+    toggle.disabled = false;
+  }
+}
+
+$('#anime-watcher-toggle').addEventListener('change', async (event) => {
+  const toggle = event.currentTarget;
+  const desired = toggle.checked;
+  const previous = !desired;
+  const label = $('#anime-watcher-state');
+  const errorNode = $('#anime-watcher-error');
+  toggle.disabled = true;
+  errorNode.hidden = true;
+  try {
+    const setting = await api('/api/settings/anime-watcher', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json', 'X-HomeNode-Request': '1'},
+      body: JSON.stringify({enabled: desired}),
+    });
+    toggle.checked = setting.enabled === true;
+    label.textContent = toggle.checked ? 'Включено' : 'Выключено';
+    toast(toggle.checked ? 'Автопроверка новых серий включена' : 'Автопроверка новых серий выключена');
+  } catch (error) {
+    toggle.checked = previous;
+    label.textContent = previous ? 'Включено' : 'Выключено';
+    errorNode.textContent = `Не удалось сохранить настройку: ${error.message}`;
+    errorNode.hidden = false;
+  } finally {
+    toggle.disabled = false;
+  }
+});
 
 $('#logout').addEventListener('click', async () => {
   await api('/api/session/logout', {method: 'POST', headers: {'X-HomeNode-Request': '1'}});

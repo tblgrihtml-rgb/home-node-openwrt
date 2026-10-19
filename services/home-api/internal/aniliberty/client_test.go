@@ -9,6 +9,22 @@ import (
 	"time"
 )
 
+func TestMagnetInfoHashNormalizesHexAndBase32(t *testing.T) {
+	const hash = "0123456789abcdef0123456789abcdef01234567"
+	for _, magnet := range []string{
+		"magnet:?xt=urn:btih:" + hash + "&dn=episode",
+		"magnet:?dn=episode&xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH",
+	} {
+		got, ok := MagnetInfoHash(magnet)
+		if !ok || got != hash {
+			t.Fatalf("MagnetInfoHash(%q) = %q, %v", magnet, got, ok)
+		}
+	}
+	if _, ok := MagnetInfoHash("magnet:?xt=urn:btih:bad"); ok {
+		t.Fatal("invalid infohash must be rejected")
+	}
+}
+
 func TestSearchAndTorrents(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
