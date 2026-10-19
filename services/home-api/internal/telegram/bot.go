@@ -352,12 +352,20 @@ func torrentIncludesEpisode(label string, episode float64) bool {
 	if len(match) < 2 {
 		return false
 	}
-	last := match[1]
-	if len(match) > 2 && match[2] != "" {
-		last = match[2]
+	first, err := strconv.ParseFloat(match[1], 64)
+	if err != nil {
+		return false
 	}
-	maximum, err := strconv.ParseFloat(last, 64)
-	return err == nil && maximum >= episode
+	last := first
+	if len(match) > 2 && match[2] != "" {
+		last, err = strconv.ParseFloat(match[2], 64)
+		if err != nil {
+			return false
+		}
+	}
+	// Automatic updates must only enqueue a torrent for this exact episode.
+	// A season pack such as [1-12] contains the episode but duplicates older ones.
+	return first == episode && last == episode
 }
 
 func (b *Bot) watchDownloads(ctx context.Context) {

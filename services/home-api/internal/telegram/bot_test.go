@@ -25,19 +25,23 @@ func TestLatestEpisodeUsesHighestOrdinal(t *testing.T) {
 
 func TestSelectAnimeTorrentPrefers1080pAndActiveSeeders(t *testing.T) {
 	torrents := []aniliberty.Torrent{
-		{ID: 1, Label: "Series [1-3]", Magnet: "magnet:?xt=urn:btih:one", Seeders: 200, Quality: struct {
+		{ID: 1, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:one", Seeders: 200, Quality: struct {
 			Value       string `json:"value"`
 			Description string `json:"description"`
 		}{Value: "720p", Description: "720p"}},
-		{ID: 2, Label: "Series [1-2]", Magnet: "magnet:?xt=urn:btih:two", Seeders: 90, Quality: struct {
+		{ID: 2, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:two", Seeders: 10, Quality: struct {
 			Value       string `json:"value"`
 			Description string `json:"description"`
 		}{Value: "1080p", Description: "1080p"}},
-		{ID: 3, Label: "Series [1-3]", Magnet: "magnet:?xt=urn:btih:three", Seeders: 50, Size: 100, Quality: struct {
+		{ID: 3, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:three", Seeders: 50, Size: 100, Quality: struct {
 			Value       string `json:"value"`
 			Description string `json:"description"`
 		}{Value: "1080p", Description: "1080p"}},
-		{ID: 4, Label: "Series [1-3]", Magnet: "", Seeders: 999, Quality: struct {
+		{ID: 4, Label: "Series [1-3]", Magnet: "magnet:?xt=urn:btih:pack", Seeders: 999, Quality: struct {
+			Value       string `json:"value"`
+			Description string `json:"description"`
+		}{Value: "1080p", Description: "1080p"}},
+		{ID: 5, Label: "Series [3]", Magnet: "", Seeders: 999, Quality: struct {
 			Value       string `json:"value"`
 			Description string `json:"description"`
 		}{Value: "1080p", Description: "1080p"}},
@@ -47,7 +51,10 @@ func TestSelectAnimeTorrentPrefers1080pAndActiveSeeders(t *testing.T) {
 		t.Fatalf("selected torrent = %#v, ok=%v", got, ok)
 	}
 	if _, ok := selectAnimeTorrent(torrents, 4); ok {
-		t.Fatal("should not choose a torrent that does not contain the new episode")
+		t.Fatal("should not choose a torrent without an exact matching episode")
+	}
+	if torrentIncludesEpisode("Series [1-3]", 3) {
+		t.Fatal("season pack must not be selected for automatic single-episode updates")
 	}
 }
 
