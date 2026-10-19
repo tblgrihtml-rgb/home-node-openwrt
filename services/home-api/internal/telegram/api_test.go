@@ -170,3 +170,41 @@ func TestNewBotMessageDeletesPreviousBotMessageInSameChat(t *testing.T) {
 		t.Fatalf("methods = %v, want send, send, delete", methods)
 	}
 }
+
+func TestPersistentAnimeOfferSurvivesLaterBotMessages(t *testing.T) {
+	var methods []string
+	var nextMessageID int64 = 200
+	deleted := make([]int64, 0, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		methods = append(methods, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/deleteMessage") {
+			var payload map[string]int64
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Errorf("decode delete request: %v", err)
+			}
+			deleted = append(deleted, payload["message_id"])
+			_, _ = w.Write([]byte(`{"ok":true,"result":true}`))
+			return
+		}
+		id := nextMessageID
+		nextMessageID++
+		_, _ = fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, id)
+	}))
+	defer server.Close()
+
+	client := newAPIClient(server.URL, "test-token", "", "", "")
+	if err := client.sendMessage(context.Background(), 123, "Menu", InlineKeyboardMarkup{}); err != nil {
+		t.Fatal(err)
+	}
+	messageID, err := client.sendPersistentMessage(context.Background(), 123, "New episode", InlineKeyboardMarkup{})
+	if err != nil || messageID != 201 {
+		t.Fatalf("persistent message ID=%d err=%v", messageID, err)
+	}
+	if err := client.sendMessage(context.Background(), 123, "Later status", InlineKeyboardMarkup{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 1 || deleted[0] != 200 {
+		t.Fatalf("deleted message IDs = %v; want only earlier replaceable message 200", deleted)
+	}
+}

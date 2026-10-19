@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -259,103 +261,87 @@ func (b *Bot) watchAnimeEpisodes(ctx context.Context) {
 			if !ok {
 				continue
 			}
-			current := store.TelegramAnimeEpisodeState{
-				ReleaseID: item.ReleaseID, EpisodeID: latest.ID, Ordinal: latest.Ordinal, Name: latest.Name,
-			}
 			previous, known, err := b.store.TelegramAnimeEpisode(ctx, item.ReleaseID)
 			if err != nil {
 				b.logger.Warn("load anime episode state", "release_id", item.ReleaseID, "error", err)
 				continue
 			}
 			if !known {
-				if err := b.store.SetTelegramAnimeEpisode(ctx, current); err != nil {
+				if err := b.store.SetTelegramAnimeEpisode(ctx, store.TelegramAnimeEpisodeState{ReleaseID: item.ReleaseID, EpisodeID: latest.ID, Ordinal: latest.Ordinal, Name: latest.Name}); err != nil {
 					b.logger.Warn("save anime episode baseline", "release_id", item.ReleaseID, "error", err)
 				}
 				continue
 			}
-			retryMissingEpisode := false
-			if latest.Ordinal < previous.Ordinal {
-				continue
+			filesUnderstandable := false
+			for _, file := range item.Files {
+				if mediaEpisodeNumber.MatchString(file.Name) {
+					filesUnderstandable = true
+					break
+				}
 			}
-			if latest.Ordinal == previous.Ordinal {
-				present, filenamesUnderstandable := episodeFilePresent(item.Files, latest.Ordinal)
-				if present {
-					if latest.ID != previous.EpisodeID {
-						current.TorrentID, current.TorrentHash = previous.TorrentID, previous.TorrentHash
-						_ = b.store.SetTelegramAnimeEpisode(ctx, current)
-					}
-					continue
-				}
-				if !filenamesUnderstandable {
-					continue
-				}
-				if previous.TorrentHash != "" {
-					downloads, err := b.local.downloads(ctx)
-					if err != nil {
-						b.logger.Warn("check exact anime torrent before retry", "release_id", item.ReleaseID, "error", err)
-						continue
-					}
-					if activeTorrentWithHash(downloads, previous.TorrentHash) {
-						continue
-					}
-				}
-				retryMissingEpisode = true
+			if !filesUnderstandable {
+				continue
 			}
 			torrents, err := b.local.animeTorrents(ctx, item.ReleaseID)
 			if err != nil {
 				b.logger.Warn("load torrents for new anime episode", "release_id", item.ReleaseID, "error", err)
 				continue
 			}
-			var torrent aniliberty.Torrent
-			var torrentOK bool
-			if retryMissingEpisode && previous.TorrentHash != "" {
-				torrent, torrentOK = selectAnimeTorrentByHash(torrents, latest.Ordinal, previous.TorrentHash)
-				if !torrentOK {
-					b.logger.Info("previous anime torrent is no longer listed; no substitute selected", "release_id", item.ReleaseID, "ordinal", latest.Ordinal, "torrent_hash", previous.TorrentHash)
+			for _, episode := range details.Episodes {
+				if episode.Ordinal < previous.Ordinal {
 					continue
 				}
-			} else {
-				torrent, torrentOK = selectAnimeTorrent(torrents, latest.Ordinal)
-			}
-			if !torrentOK {
-				b.logger.Info("new anime episode has no usable torrent yet", "release_id", item.ReleaseID, "ordinal", latest.Ordinal)
-				continue
-			}
-			hash, ok := aniliberty.MagnetInfoHash(torrent.Magnet)
-			if !ok {
-				b.logger.Warn("skip anime torrent without a valid infohash", "release_id", item.ReleaseID, "torrent_id", torrent.ID)
-				continue
-			}
-			current.TorrentID, current.TorrentHash = torrent.ID, hash
-			if err := b.store.SetTelegramAnimeEpisode(ctx, current); err != nil {
-				b.logger.Warn("pin selected anime torrent before queueing", "release_id", item.ReleaseID, "torrent_hash", hash, "error", err)
-				continue
-			}
-			if err := b.local.downloadAnime(ctx, item.ReleaseID, torrent.ID, item.Title, hash); err != nil {
-				b.logger.Warn("queue exact anime torrent", "release_id", item.ReleaseID, "torrent_id", torrent.ID, "torrent_hash", hash, "error", err)
-				continue
-			}
-			if err := b.store.SetTelegramAnimeEpisode(ctx, current); err != nil {
-				b.logger.Warn("save anime episode state", "release_id", item.ReleaseID, "error", err)
-			}
-			if paired {
-				label := fmt.Sprintf("Серия %.1f", latest.Ordinal)
-				if latest.Ordinal == float64(int(latest.Ordinal)) {
-					label = fmt.Sprintf("Серия %d", int(latest.Ordinal))
+				present, _ := episodeFilePresent(item.Files, episode.Ordinal)
+				if present {
+					continue
 				}
-				if strings.TrimSpace(latest.Name) != "" {
-					label += " · " + latest.Name
+				choices := selectAnimeTorrentChoices(torrents, episode.Ordinal, 3)
+				encoded, err := json.Marshal(choices)
+				if err != nil {
+					continue
 				}
-				quality := torrent.Quality.Description
-				if quality == "" {
-					quality = torrent.Quality.Value
+				if len(choices) == 0 {
+					existing, lookupErr := b.store.TelegramAnimeOffer(ctx, item.ReleaseID, episode.ID)
+					if lookupErr == nil && existing.Status != "pending" {
+						continue
+					}
+					if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+						b.logger.Warn("load waiting anime episode offer", "release_id", item.ReleaseID, "error", lookupErr)
+						continue
+					}
+					if lookupErr == nil {
+						continue
+					}
 				}
-				if quality == "" {
-					quality = "качество не указано"
+				offer, err := b.store.CreateTelegramAnimeOffer(ctx, store.TelegramAnimeOffer{
+					ReleaseID: item.ReleaseID, EpisodeID: episode.ID, Ordinal: episode.Ordinal,
+					Name: episode.Name, Title: item.Title, Options: string(encoded),
+				})
+				if err != nil {
+					b.logger.Warn("save anime episode offer", "release_id", item.ReleaseID, "error", err)
+					continue
 				}
-				message := fmt.Sprintf("🆕 <b>Вышла новая серия</b>\n%s\n%s\n\n⬇️ Раздача добавлена в загрузки (%s, %d сидов).", html.EscapeString(item.Title), html.EscapeString(label), html.EscapeString(quality), torrent.Seeders)
-				if err := b.api.sendMessage(ctx, owner.ChatID, message, InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{{{Text: "🎞 Открыть медиатеку", CallbackData: "menu:library"}}}}); err != nil {
-					b.logger.Warn("send anime episode notification", "release_id", item.ReleaseID, "error", err)
+				if offer.Status != "pending" {
+					continue
+				}
+				if !paired {
+					continue
+				}
+				if err := b.sendAnimeEpisodeOffer(ctx, owner.ChatID, offer, choices); err != nil {
+					b.logger.Warn("send anime episode offer", "release_id", item.ReleaseID, "episode_id", episode.ID, "error", err)
+					continue
+				}
+				status := "offered"
+				if len(choices) == 0 {
+					status = "waiting"
+				}
+				if err := b.store.SetTelegramAnimeOfferStatus(ctx, offer.ID, status); err != nil {
+					b.logger.Warn("mark anime episode offer as sent", "offer_id", offer.ID, "error", err)
+				}
+			}
+			if latest.Ordinal > previous.Ordinal {
+				if err := b.store.SetTelegramAnimeEpisode(ctx, store.TelegramAnimeEpisodeState{ReleaseID: item.ReleaseID, EpisodeID: latest.ID, Ordinal: latest.Ordinal, Name: latest.Name}); err != nil {
+					b.logger.Warn("advance anime release cursor", "release_id", item.ReleaseID, "error", err)
 				}
 			}
 		}
@@ -371,6 +357,78 @@ func (b *Bot) watchAnimeEpisodes(ctx context.Context) {
 			check()
 		}
 	}
+}
+
+type animeTorrentChoice struct {
+	ID      int64  `json:"id"`
+	Hash    string `json:"hash"`
+	Label   string `json:"label"`
+	Quality string `json:"quality"`
+	Codec   string `json:"codec"`
+	Size    int64  `json:"size"`
+	Seeders int    `json:"seeders"`
+}
+
+func selectAnimeTorrentChoices(torrents []aniliberty.Torrent, episode float64, limit int) []animeTorrentChoice {
+	choices := make([]animeTorrentChoice, 0, limit)
+	seen := make(map[string]bool)
+	for len(choices) < limit {
+		torrent, ok := selectNextAnimeTorrent(torrents, episode, seen)
+		if !ok {
+			break
+		}
+		hash, _ := aniliberty.MagnetInfoHash(torrent.Magnet)
+		seen[hash] = true
+		quality := strings.TrimSpace(torrent.Quality.Description)
+		if quality == "" {
+			quality = strings.TrimSpace(torrent.Quality.Value)
+		}
+		codec := strings.TrimSpace(torrent.Codec.Label)
+		if codec == "" {
+			codec = strings.TrimSpace(torrent.Codec.Value)
+		}
+		choices = append(choices, animeTorrentChoice{ID: torrent.ID, Hash: hash, Label: torrent.Label, Quality: quality, Codec: codec, Size: torrent.Size, Seeders: torrent.Seeders})
+	}
+	return choices
+}
+
+func selectNextAnimeTorrent(torrents []aniliberty.Torrent, episode float64, excluded map[string]bool) (aniliberty.Torrent, bool) {
+	filtered := make([]aniliberty.Torrent, 0, len(torrents))
+	for _, torrent := range torrents {
+		hash, valid := aniliberty.MagnetInfoHash(torrent.Magnet)
+		if valid && !excluded[hash] && torrentIncludesEpisode(torrent.Label, episode) {
+			filtered = append(filtered, torrent)
+		}
+	}
+	return selectAnimeTorrent(filtered, episode)
+}
+
+func (b *Bot) sendAnimeEpisodeOffer(ctx context.Context, chatID int64, offer store.TelegramAnimeOffer, choices []animeTorrentChoice) error {
+	label := fmt.Sprintf("Серия %s", strconv.FormatFloat(offer.Ordinal, 'f', -1, 64))
+	if strings.TrimSpace(offer.Name) != "" {
+		label += " · " + offer.Name
+	}
+	rows := make([][]InlineKeyboardButton, 0, len(choices)+1)
+	for i, choice := range choices {
+		text := strings.TrimSpace(choice.Quality + " " + choice.Codec)
+		if text == "" {
+			text = "Раздача"
+		}
+		if choice.Size > 0 {
+			text += fmt.Sprintf(" · %.0f МБ", float64(choice.Size)/(1024*1024))
+		}
+		text += fmt.Sprintf(" · %d↑", choice.Seeders)
+		rows = append(rows, []InlineKeyboardButton{{Text: short(text, 55), CallbackData: fmt.Sprintf("ep:%d:%d", offer.ID, i)}})
+	}
+	rows = append(rows, []InlineKeyboardButton{{Text: "Пропустить", CallbackData: fmt.Sprintf("ei:%d", offer.ID)}})
+	message := fmt.Sprintf("🆕 <b>Вышла новая серия</b>\n%s\n%s", html.EscapeString(offer.Title), html.EscapeString(label))
+	if len(choices) > 0 {
+		message += "\n\nВыбери раздачу для загрузки или пропусти уведомление."
+	} else {
+		message += "\n\nПока доступен только торрент с несколькими сериями — чтобы не скачать дубли, я его не добавляю. Проверю снова завтра и пришлю варианты, когда появится отдельная серия."
+	}
+	_, err := b.api.sendPersistentMessage(ctx, chatID, message, InlineKeyboardMarkup{Rows: rows})
+	return err
 }
 
 func latestEpisode(episodes []aniliberty.Episode) (aniliberty.Episode, bool) {
@@ -714,6 +772,29 @@ func (b *Bot) handleCallback(ctx context.Context, callback *CallbackQuery) {
 				b.downloadAnime(ctx, chatID, releaseID, torrentID)
 			}
 		}
+	case "ep":
+		if len(parts) == 3 {
+			offerID, offerErr := strconv.ParseInt(parts[1], 10, 64)
+			slot, slotErr := strconv.Atoi(parts[2])
+			if offerErr == nil && slotErr == nil && offerID > 0 && slot >= 0 {
+				messageID := int64(0)
+				if callback.Message != nil {
+					messageID = callback.Message.ID
+				}
+				b.downloadAnimeOffer(ctx, chatID, messageID, offerID, slot)
+			}
+		}
+	case "ei":
+		if offerID, err := strconv.ParseInt(strings.TrimPrefix(callback.Data, "ei:"), 10, 64); err == nil && offerID > 0 {
+			if err := b.store.SetTelegramAnimeOfferStatus(ctx, offerID, "dismissed"); err != nil {
+				b.logger.Warn("dismiss anime episode offer", "offer_id", offerID, "error", err)
+				b.api.answerCallback(ctx, callback.ID, "Не удалось пропустить")
+				return
+			}
+			if callback.Message != nil {
+				_ = b.api.deleteMessage(ctx, chatID, callback.Message.ID)
+			}
+		}
 	case "r":
 		if id, ok := callbackInt(parts, 1); ok {
 			b.downloadTracker(ctx, chatID, id)
@@ -755,6 +836,40 @@ func (b *Bot) handleCallback(ctx context.Context, callback *CallbackQuery) {
 			b.sendMusicTrack(ctx, chatID, id, true)
 		}
 	}
+}
+
+func (b *Bot) downloadAnimeOffer(ctx context.Context, chatID, messageID, offerID int64, slot int) {
+	offer, err := b.store.TelegramAnimeOfferByID(ctx, offerID)
+	if err != nil || (offer.Status != "offered" && offer.Status != "pending") {
+		return
+	}
+	var choices []animeTorrentChoice
+	if err := json.Unmarshal([]byte(offer.Options), &choices); err != nil || slot >= len(choices) {
+		return
+	}
+	choice := choices[slot]
+	if err := b.store.SetTelegramAnimeOfferStatus(ctx, offer.ID, "downloading"); err != nil {
+		return
+	}
+	if err := b.local.downloadAnime(ctx, offer.ReleaseID, choice.ID, offer.Title, choice.Hash); err != nil {
+		_ = b.store.SetTelegramAnimeOfferStatus(ctx, offer.ID, "offered")
+		b.logger.Warn("queue anime episode from Telegram offer", "offer_id", offer.ID, "torrent_id", choice.ID, "error", err)
+		_ = b.api.sendMessage(ctx, chatID, "Не удалось добавить выбранную раздачу: "+html.EscapeString(err.Error()), InlineKeyboardMarkup{})
+		return
+	}
+	if err := b.store.SetTelegramAnimeOfferStatus(ctx, offer.ID, "queued"); err != nil {
+		b.logger.Warn("mark anime episode offer queued", "offer_id", offer.ID, "error", err)
+	}
+	if err := b.store.SetTelegramAnimeEpisode(ctx, store.TelegramAnimeEpisodeState{
+		ReleaseID: offer.ReleaseID, EpisodeID: offer.EpisodeID, Ordinal: offer.Ordinal,
+		Name: offer.Name, TorrentID: choice.ID, TorrentHash: choice.Hash,
+	}); err != nil {
+		b.logger.Warn("save selected anime torrent identity", "offer_id", offer.ID, "error", err)
+	}
+	if messageID > 0 {
+		_ = b.api.deleteMessage(ctx, chatID, messageID)
+	}
+	_ = b.api.sendMessage(ctx, chatID, fmt.Sprintf("⬇️ Выбранная раздача серии %s добавлена в загрузки.", html.EscapeString(strconv.FormatFloat(offer.Ordinal, 'f', -1, 64))), InlineKeyboardMarkup{})
 }
 
 func (b *Bot) mainMenu(ctx context.Context, chatID int64) {

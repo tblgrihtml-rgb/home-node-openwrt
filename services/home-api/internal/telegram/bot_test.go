@@ -82,6 +82,26 @@ func TestSelectAnimeTorrentPrefersEfficientSmallerEncodeAtSameResolution(t *test
 	}
 }
 
+func TestAnimeEpisodeOffersOnlyExactSingleEpisodeTorrents(t *testing.T) {
+	makeTorrent := func(id int64, label, hash string, size int64) aniliberty.Torrent {
+		item := aniliberty.Torrent{ID: id, Label: label, Magnet: "magnet:?xt=urn:btih:" + hash, Size: size, Seeders: 8}
+		item.Quality.Value = "1080p"
+		item.Codec.Value = "HEVC"
+		return item
+	}
+	choices := selectAnimeTorrentChoices([]aniliberty.Torrent{
+		makeTorrent(1, "Show [1-3]", "1111111111111111111111111111111111111111", 700),
+		makeTorrent(2, "Show [3]", "2222222222222222222222222222222222222222", 300),
+		makeTorrent(3, "Show [3]", "3333333333333333333333333333333333333333", 250),
+	}, 3, 3)
+	if len(choices) != 2 {
+		t.Fatalf("choices = %#v; want only two exact single-episode torrents", choices)
+	}
+	if choices[0].ID != 3 || choices[1].ID != 2 {
+		t.Fatalf("choices order = %#v; want smaller encode first", choices)
+	}
+}
+
 func TestPinnedAnimeTorrentUsesExactHashInsteadOfAnotherCandidate(t *testing.T) {
 	torrents := []aniliberty.Torrent{
 		{ID: 10, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},

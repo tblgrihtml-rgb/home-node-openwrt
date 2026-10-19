@@ -86,6 +86,37 @@ func TestAnimeEpisodeStoresSelectedTorrentIdentity(t *testing.T) {
 	}
 }
 
+func TestTelegramAnimeOfferIsPersistentAndIdempotent(t *testing.T) {
+	database, err := Open(filepath.Join(t.TempDir(), "offers.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	ctx := context.Background()
+	want := TelegramAnimeOffer{ReleaseID: 10322, EpisodeID: "ep-3", Ordinal: 3, Name: "Третья", Title: "Тайтл", Options: `[{"id":7,"hash":"0123"}]`}
+	first, err := database.CreateTelegramAnimeOffer(ctx, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ID == 0 || first.Status != "pending" || first.Options != want.Options {
+		t.Fatalf("unexpected offer: %#v", first)
+	}
+	if err := database.SetTelegramAnimeOfferStatus(ctx, first.ID, "offered"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := database.CreateTelegramAnimeOffer(ctx, TelegramAnimeOffer{ReleaseID: want.ReleaseID, EpisodeID: want.EpisodeID, Options: `[]`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID != first.ID || second.Status != "offered" || second.Options != want.Options {
+		t.Fatalf("re-created offer should retain its sent options/status: %#v", second)
+	}
+	byID, err := database.TelegramAnimeOfferByID(ctx, first.ID)
+	if err != nil || byID.EpisodeID != want.EpisodeID {
+		t.Fatalf("lookup by ID = %#v, %v", byID, err)
+	}
+}
+
 func TestAnimeEpisodeIdentityMigrationIsAdditive(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	legacy, err := sql.Open("sqlite", path)

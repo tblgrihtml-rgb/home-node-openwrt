@@ -52,6 +52,17 @@ type TelegramAnimeEpisodeState struct {
 	TorrentHash string
 }
 
+type TelegramAnimeOffer struct {
+	ID        int64
+	ReleaseID int64
+	EpisodeID string
+	Ordinal   float64
+	Name      string
+	Title     string
+	Options   string
+	Status    string
+}
+
 type TelegramMusicTrack struct {
 	ID           int64
 	FileUniqueID string
@@ -133,6 +144,18 @@ func Open(path string) (*Store, error) {
 			torrent_id INTEGER NOT NULL DEFAULT 0,
 			torrent_hash TEXT NOT NULL DEFAULT '',
 			updated_at TEXT NOT NULL
+		);
+		CREATE TABLE IF NOT EXISTS telegram_anime_offers (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			release_id INTEGER NOT NULL,
+			episode_id TEXT NOT NULL,
+			ordinal REAL NOT NULL,
+			name TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			options TEXT NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending',
+			updated_at TEXT NOT NULL,
+			UNIQUE(release_id, episode_id)
 		);
 		CREATE TABLE IF NOT EXISTS telegram_music_tracks (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -251,6 +274,39 @@ func (s *Store) SetTelegramAnimeEpisode(ctx context.Context, state TelegramAnime
 			episode_id=excluded.episode_id, ordinal=excluded.ordinal, name=excluded.name,
 			torrent_id=excluded.torrent_id, torrent_hash=excluded.torrent_hash, updated_at=excluded.updated_at`,
 		state.ReleaseID, state.EpisodeID, state.Ordinal, state.Name, state.TorrentID, state.TorrentHash, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+func (s *Store) CreateTelegramAnimeOffer(ctx context.Context, offer TelegramAnimeOffer) (TelegramAnimeOffer, error) {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO telegram_anime_offers(release_id, episode_id, ordinal, name, title, options, status, updated_at)
+		VALUES(?,?,?,?,?,?,'pending',?) ON CONFLICT(release_id, episode_id) DO UPDATE SET
+			ordinal=excluded.ordinal, name=excluded.name, title=excluded.title, options=excluded.options,
+			status='pending', updated_at=excluded.updated_at
+			WHERE telegram_anime_offers.status IN ('pending','waiting')`,
+		offer.ReleaseID, offer.EpisodeID, offer.Ordinal, offer.Name, offer.Title, offer.Options, time.Now().UTC().Format(time.RFC3339))
+	if err != nil {
+		return TelegramAnimeOffer{}, err
+	}
+	return s.TelegramAnimeOffer(ctx, offer.ReleaseID, offer.EpisodeID)
+}
+
+func (s *Store) TelegramAnimeOfferByID(ctx context.Context, id int64) (TelegramAnimeOffer, error) {
+	var offer TelegramAnimeOffer
+	err := s.db.QueryRowContext(ctx, `SELECT id, release_id, episode_id, ordinal, name, title, options, status FROM telegram_anime_offers WHERE id=?`, id).
+		Scan(&offer.ID, &offer.ReleaseID, &offer.EpisodeID, &offer.Ordinal, &offer.Name, &offer.Title, &offer.Options, &offer.Status)
+	return offer, err
+}
+
+func (s *Store) TelegramAnimeOffer(ctx context.Context, releaseID int64, episodeID string) (TelegramAnimeOffer, error) {
+	var offer TelegramAnimeOffer
+	err := s.db.QueryRowContext(ctx, `SELECT id, release_id, episode_id, ordinal, name, title, options, status FROM telegram_anime_offers WHERE release_id=? AND episode_id=?`, releaseID, episodeID).
+		Scan(&offer.ID, &offer.ReleaseID, &offer.EpisodeID, &offer.Ordinal, &offer.Name, &offer.Title, &offer.Options, &offer.Status)
+	return offer, err
+}
+
+func (s *Store) SetTelegramAnimeOfferStatus(ctx context.Context, id int64, status string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE telegram_anime_offers SET status=?, updated_at=? WHERE id=?`, status, time.Now().UTC().Format(time.RFC3339), id)
 	return err
 }
 

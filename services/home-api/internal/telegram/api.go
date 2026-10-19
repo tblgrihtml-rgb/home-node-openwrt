@@ -180,6 +180,22 @@ func (c *apiClient) sendMessage(ctx context.Context, chatID int64, text string, 
 	return c.sendMessageWithRichFallback(ctx, chatID, text, text, keyboard)
 }
 
+// sendPersistentMessage deliberately opts out of the chat's replace-old-message
+// behavior so actionable notifications remain available until the owner acts.
+func (c *apiClient) sendPersistentMessage(ctx context.Context, chatID int64, text string, keyboard InlineKeyboardMarkup) (int64, error) {
+	payload := map[string]any{
+		"chat_id": chatID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": true,
+	}
+	if len(keyboard.Rows) > 0 {
+		payload["reply_markup"] = keyboard
+	}
+	var message Message
+	if err := c.call(ctx, "sendMessage", payload, &message); err != nil {
+		return 0, err
+	}
+	return message.ID, nil
+}
+
 // sendRichMessage sends native Rich Messages where available and keeps a
 // separate legacy-HTML rendering for Bot API servers that do not support it.
 func (c *apiClient) sendRichMessage(ctx context.Context, chatID int64, richHTML, legacyHTML string, keyboard InlineKeyboardMarkup) error {
