@@ -12,6 +12,7 @@ import (
 	"html"
 	"log/slog"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -803,6 +804,10 @@ func (b *Bot) handleCallback(ctx context.Context, callback *CallbackQuery) {
 		if id, ok := callbackInt(parts, 1); ok {
 			b.showDownload(ctx, chatID, id)
 		}
+	case "dl":
+		if offset, ok := callbackIntAllowZero(parts, 1); ok {
+			b.showDownloadsPage(ctx, chatID, int(offset))
+		}
 	case "c":
 		if len(parts) == 3 {
 			if id, err := strconv.ParseInt(parts[2], 10, 64); err == nil {
@@ -1037,29 +1042,79 @@ func (b *Bot) downloadTracker(ctx context.Context, chatID, topicID int64) {
 }
 
 func (b *Bot) showDownloads(ctx context.Context, chatID int64) {
+	b.showDownloadsPage(ctx, chatID, 0)
+}
+
+const downloadListPageSize = 8
+
+func newestDownloadsFirst(items []transmission.Torrent) []transmission.Torrent {
+	ordered := append([]transmission.Torrent(nil), items...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].AddedDate == ordered[j].AddedDate {
+			return ordered[i].ID > ordered[j].ID
+		}
+		return ordered[i].AddedDate > ordered[j].AddedDate
+	})
+	return ordered
+}
+
+func downloadStateLabel(item transmission.Torrent) string {
+	if item.PercentDone >= 1 {
+		return "готово"
+	}
+	switch item.Status {
+	case 4:
+		return "скачивается"
+	case 6:
+		return "раздаётся"
+	case 0:
+		return "пауза"
+	default:
+		return "в очереди"
+	}
+}
+
+func (b *Bot) showDownloadsPage(ctx context.Context, chatID int64, offset int) {
 	items, err := b.local.downloads(ctx)
 	if err != nil {
 		b.sendError(ctx, chatID, err)
 		return
 	}
-	rows := make([][]InlineKeyboardButton, 0, 9)
-	for i, item := range items {
-		if i >= 8 {
-			break
-		}
-		rows = append(rows, []InlineKeyboardButton{{
-			Text:         fmt.Sprintf("%d%% · %s", int(item.PercentDone*100), short(item.Name, 38)),
-			CallbackData: "d:" + strconv.FormatInt(item.ID, 10),
-		}})
-	}
 	if len(items) == 0 {
 		_ = b.api.sendMessage(ctx, chatID, "⬇️ Загрузок пока нет.", b.mainKeyboard())
 		return
 	}
-	rows = append(rows, []InlineKeyboardButton{{Text: "↻ Обновить", CallbackData: "menu:downloads"}, {Text: "← Меню", CallbackData: "menu:home"}})
+	items = newestDownloadsFirst(items)
+	pageCount := (len(items) + downloadListPageSize - 1) / downloadListPageSize
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= len(items) {
+		offset = (pageCount - 1) * downloadListPageSize
+	}
+	end := min(offset+downloadListPageSize, len(items))
+	rows := make([][]InlineKeyboardButton, 0, downloadListPageSize+2)
+	for _, item := range items[offset:end] {
+		label := fmt.Sprintf("#%d · %d%% · %s · %s", item.ID, int(item.PercentDone*100), humanBytes(item.TotalSize), short(item.Name, 30))
+		rows = append(rows, []InlineKeyboardButton{{
+			Text:         short(label, 60),
+			CallbackData: "d:" + strconv.FormatInt(item.ID, 10),
+		}})
+	}
+	nav := make([]InlineKeyboardButton, 0, 2)
+	if offset > 0 {
+		nav = append(nav, InlineKeyboardButton{Text: "← Назад", CallbackData: fmt.Sprintf("dl:%d", max(0, offset-downloadListPageSize))})
+	}
+	if end < len(items) {
+		nav = append(nav, InlineKeyboardButton{Text: "Дальше →", CallbackData: fmt.Sprintf("dl:%d", end)})
+	}
+	if len(nav) > 0 {
+		rows = append(rows, nav)
+	}
+	rows = append(rows, []InlineKeyboardButton{{Text: "↻ Обновить", CallbackData: fmt.Sprintf("dl:%d", offset)}, {Text: "← Меню", CallbackData: "menu:home"}})
 	_ = b.api.sendRichMessage(ctx, chatID,
-		fmt.Sprintf("<h1>⬇️ Загрузки</h1><p>Активных и сохранённых задач: <b>%d</b></p><p>Выберите задачу ниже, чтобы посмотреть скорость, прогресс и действия.</p>", len(items)),
-		fmt.Sprintf("⬇️ <b>Загрузки</b>\nЗадач: %d\nВыберите задачу для управления:", len(items)), InlineKeyboardMarkup{Rows: rows})
+		fmt.Sprintf("<h1>⬇️ Загрузки</h1><p>Задач: <b>%d</b> · страница %d из %d</p><p>Обновлено сейчас. Новые задачи сверху; # и размер различают одинаковые названия.</p>", len(items), offset/downloadListPageSize+1, pageCount),
+		fmt.Sprintf("⬇️ <b>Загрузки</b>\nЗадач: %d · страница %d из %d\nОбновлено сейчас. Новые задачи сверху; # и размер различают одинаковые названия.", len(items), offset/downloadListPageSize+1, pageCount), InlineKeyboardMarkup{Rows: rows})
 }
 
 func (b *Bot) showDownload(ctx context.Context, chatID, id int64) {
@@ -1083,8 +1138,8 @@ func (b *Bot) showDownload(ctx context.Context, chatID, id int64) {
 	if item.Status == 0 {
 		action, label = "s", "▶️ Продолжить"
 	}
-	text := fmt.Sprintf("⬇️ <b>%s</b>\n\nГотово: %d%%\nСкорость: %s/с\nПиры: %d\nРазмер: %s",
-		html.EscapeString(item.Name), int(item.PercentDone*100), humanBytes(item.RateDownload), item.PeersConnected, humanBytes(item.TotalSize))
+	text := fmt.Sprintf("⬇️ <b>%s</b>\n\nСостояние: %s\nГотово: %d%%\nСкорость: %s/с\nПиры: %d\nРазмер: %s\nID задачи: #%d",
+		html.EscapeString(item.Name), downloadStateLabel(*item), int(item.PercentDone*100), humanBytes(item.RateDownload), item.PeersConnected, humanBytes(item.TotalSize), item.ID)
 	if item.ErrorString != "" {
 		text += "\nОшибка: " + html.EscapeString(item.ErrorString)
 	}

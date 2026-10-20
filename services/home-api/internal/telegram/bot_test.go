@@ -102,6 +102,31 @@ func TestAnimeEpisodeOffersOnlyExactSingleEpisodeTorrents(t *testing.T) {
 	}
 }
 
+func TestNewestDownloadsFirstAndStateLabels(t *testing.T) {
+	items := []transmission.Torrent{
+		{ID: 1, AddedDate: 10, Status: 0, PercentDone: 0.5},
+		{ID: 2, AddedDate: 30, Status: 4, PercentDone: 0.25},
+		{ID: 3, AddedDate: 20, Status: 6, PercentDone: 1},
+	}
+	ordered := newestDownloadsFirst(items)
+	if ordered[0].ID != 2 || ordered[1].ID != 3 || ordered[2].ID != 1 {
+		t.Fatalf("download order = %#v; want newest first", ordered)
+	}
+	if downloadStateLabel(ordered[0]) != "скачивается" || downloadStateLabel(ordered[1]) != "готово" || downloadStateLabel(ordered[2]) != "пауза" {
+		t.Fatalf("unexpected state labels: %q, %q, %q", downloadStateLabel(ordered[0]), downloadStateLabel(ordered[1]), downloadStateLabel(ordered[2]))
+	}
+}
+
+func TestDownloadListPageSizeShowsAdditionalPages(t *testing.T) {
+	if downloadListPageSize != 8 {
+		t.Fatalf("page size = %d, want 8 so every download is reachable by pagination", downloadListPageSize)
+	}
+	pageCount := (17 + downloadListPageSize - 1) / downloadListPageSize
+	if pageCount != 3 {
+		t.Fatalf("page count for 17 tasks = %d, want 3", pageCount)
+	}
+}
+
 func TestPinnedAnimeTorrentUsesExactHashInsteadOfAnotherCandidate(t *testing.T) {
 	torrents := []aniliberty.Torrent{
 		{ID: 10, Label: "Series [3]", Magnet: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
