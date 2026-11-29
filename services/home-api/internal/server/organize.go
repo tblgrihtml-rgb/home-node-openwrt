@@ -18,7 +18,7 @@ func (s *Server) organizeTorrent(result map[string]any, title, libraryRoot strin
 	if !ok {
 		return
 	}
-	folder := safeFolderName(title)
+	title = strings.TrimSpace(title)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
@@ -27,6 +27,11 @@ func (s *Server) organizeTorrent(result map[string]any, title, libraryRoot strin
 		for {
 			layout, err := s.transmission.Layout(ctx, id)
 			if err == nil && layout.MetadataPercentComplete >= 1 && len(layout.Files) > 0 {
+				folder := title
+				if folder == "" {
+					folder = layout.Name
+				}
+				folder = safeFolderName(folder)
 				if err := s.applyTorrentLayout(ctx, id, folder, libraryRoot, layout.Files); err != nil {
 					s.logger.Error("organize torrent", "id", id, "title", folder, "error", err)
 					return

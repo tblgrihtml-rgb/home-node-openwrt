@@ -126,6 +126,12 @@ func Open(path string) (*Store, error) {
 			username TEXT NOT NULL DEFAULT '',
 			paired_at TEXT NOT NULL
 		);
+		CREATE TABLE IF NOT EXISTS telegram_viewers (
+			user_id INTEGER PRIMARY KEY,
+			chat_id INTEGER NOT NULL UNIQUE,
+			username TEXT NOT NULL DEFAULT '',
+			paired_at TEXT NOT NULL
+		);
 		CREATE TABLE IF NOT EXISTS telegram_state (
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL
@@ -344,7 +350,12 @@ func (s *Store) TelegramOwner(ctx context.Context) (TelegramOwner, bool, error) 
 }
 
 func (s *Store) SetTelegramOwner(ctx context.Context, owner TelegramOwner) error {
-	_, err := s.db.ExecContext(ctx, `
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO telegram_owner(id, user_id, chat_id, username, paired_at)
 		VALUES(1, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -353,11 +364,67 @@ func (s *Store) SetTelegramOwner(ctx context.Context, owner TelegramOwner) error
 			username=excluded.username,
 			paired_at=excluded.paired_at`,
 		owner.UserID, owner.ChatID, owner.Username, owner.PairedAt)
-	return err
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_viewers WHERE user_id = ?`, owner.UserID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ClearTelegramOwner(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM telegram_owner WHERE id = 1`)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_owner WHERE id = 1`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM telegram_viewers`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) TelegramViewer(ctx context.Context, userID, chatID int64) (TelegramOwner, bool, error) {
+	var viewer TelegramOwner
+	err := s.db.QueryRowContext(ctx, `SELECT user_id, chat_id, username, paired_at FROM telegram_viewers WHERE user_id = ? AND chat_id = ?`, userID, chatID).
+		Scan(&viewer.UserID, &viewer.ChatID, &viewer.Username, &viewer.PairedAt)
+	if err == sql.ErrNoRows {
+		return TelegramOwner{}, false, nil
+	}
+	return viewer, err == nil, err
+}
+
+func (s *Store) SetTelegramViewer(ctx context.Context, viewer TelegramOwner) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO telegram_viewers(user_id, chat_id, username, paired_at) VALUES(?,?,?,?)
+		ON CONFLICT(user_id) DO UPDATE SET chat_id=excluded.chat_id, username=excluded.username, paired_at=excluded.paired_at`,
+		viewer.UserID, viewer.ChatID, viewer.Username, viewer.PairedAt)
+	return err
+}
+
+func (s *Store) TelegramViewers(ctx context.Context) ([]TelegramOwner, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT user_id, chat_id, username, paired_at FROM telegram_viewers ORDER BY paired_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	viewers := make([]TelegramOwner, 0)
+	for rows.Next() {
+		var viewer TelegramOwner
+		if err := rows.Scan(&viewer.UserID, &viewer.ChatID, &viewer.Username, &viewer.PairedAt); err != nil {
+			return nil, err
+		}
+		viewers = append(viewers, viewer)
+	}
+	return viewers, rows.Err()
+}
+
+func (s *Store) DeleteTelegramViewer(ctx context.Context, userID int64) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM telegram_viewers WHERE user_id = ?`, userID)
 	return err
 }
 

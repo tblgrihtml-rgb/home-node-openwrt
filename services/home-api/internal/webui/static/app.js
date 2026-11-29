@@ -158,6 +158,39 @@ $('#reset-filters').addEventListener('click', () => {
   updateFilterCount();
 });
 
+$('#manual-download-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const magnet = $('#manual-magnet').value.trim();
+  const file = $('#manual-torrent').files[0];
+  const category = $('#manual-category').value;
+  if (Boolean(magnet) === Boolean(file)) {
+    toast('Укажите magnet-ссылку или выберите один файл .torrent');
+    return;
+  }
+  const button = $('button[type="submit"]', event.currentTarget);
+  button.disabled = true;
+  try {
+    let options;
+    if (file) {
+      const form = new FormData();
+      form.append('torrent', file, file.name);
+      form.append('category', category);
+      form.append('title', file.name.replace(/\.torrent$/i, ''));
+      options = {method: 'POST', headers: {'X-HomeNode-Request': '1'}, body: form};
+    } else {
+      options = {
+        method: 'POST', headers: {'Content-Type': 'application/json', 'X-HomeNode-Request': '1'},
+        body: JSON.stringify({magnet, category}),
+      };
+    }
+    await api('/api/downloads/add', options);
+    toast('Добавлено в загрузки');
+    $('#manual-magnet').value = '';
+    $('#manual-torrent').value = '';
+  } catch (error) { toast(error.message); }
+  finally { button.disabled = false; }
+});
+
 function animeSearchURL(query) {
   const values = new URLSearchParams({q: query, sorting: $('#filter-sorting').value});
   const fields = [['type', '#filter-type'], ['year_from', '#filter-year-from'], ['year_to', '#filter-year-to'], ['status', '#filter-status']];
@@ -1053,6 +1086,7 @@ function sourceLabel(source) { return ({aniliberty: 'AniLiberty', rutracker: 'Ru
 $('#refresh-history').addEventListener('click', loadHistory);
 
 async function loadDevices() {
+  void loadAdblockSetting();
   const container = $('#device-results');
   container.replaceChildren(emptyState('Ищем устройства…'));
   try {
@@ -1101,13 +1135,62 @@ async function loadDevices() {
 }
 $('#refresh-devices').addEventListener('click', loadDevices);
 
+async function loadAdblockSetting() {
+  const toggle = $('#adblock-toggle');
+  const label = $('#adblock-state');
+  const errorNode = $('#adblock-error');
+  toggle.disabled = true;
+  errorNode.hidden = true;
+  try {
+    const setting = await api('/api/settings/adblock');
+    toggle.checked = setting.enabled === true;
+    label.textContent = setting.enabled ? 'Включено' : 'Выключено';
+    toggle.disabled = false;
+  } catch (error) {
+    label.textContent = 'Недоступно';
+    errorNode.textContent = `Не удалось проверить Adblock: ${error.message}`;
+    errorNode.hidden = false;
+  }
+}
+
+$('#adblock-toggle').addEventListener('change', async (event) => {
+  const toggle = event.currentTarget;
+  const desired = toggle.checked;
+  const previous = !desired;
+  const label = $('#adblock-state');
+  const errorNode = $('#adblock-error');
+  toggle.disabled = true;
+  errorNode.hidden = true;
+  try {
+    const setting = await api('/api/settings/adblock', {
+      method: 'PUT',
+      headers: {'Content-Type': 'application/json', 'X-HomeNode-Request': '1'},
+      body: JSON.stringify({enabled: desired}),
+    });
+    toggle.checked = setting.enabled === true;
+    label.textContent = setting.enabled ? 'Включено' : 'Выключено';
+    toast(toggle.checked ? 'Adblock включён для домашней сети' : 'Adblock выключен');
+  } catch (error) {
+    toggle.checked = previous;
+    label.textContent = previous ? 'Включено' : 'Выключено';
+    errorNode.textContent = `Не удалось изменить Adblock: ${error.message}`;
+    errorNode.hidden = false;
+  } finally {
+    toggle.disabled = false;
+  }
+});
+
 function renderSystemHealth(health) {
   const container = $('#system-health');
   const vpn = health.vpn || {};
   const ssd = health.ssd || {};
   const backup = health.backup || {};
+  const vpnLatency = Number(vpn.latency_ms);
+  const vpnLoss = Number(vpn.packet_loss);
+  const vpnHandshakeAge = Number(vpn.handshake_age_seconds);
+  const vpnDetails = `${Number.isFinite(vpnLatency) && vpnLatency >= 0 ? `${Math.round(vpnLatency)} мс` : 'задержка н/д'} · потери ${Number.isFinite(vpnLoss) && vpnLoss >= 0 ? `${vpnLoss}%` : 'н/д'} · handshake ${Number.isFinite(vpnHandshakeAge) && vpnHandshakeAge >= 0 ? `${vpnHandshakeAge} с` : 'н/д'}`;
   const cards = [
-    ['VPN', vpn.status === 'ok' ? 'Стабильно' : vpn.status === 'degraded' ? 'Есть задержки' : vpn.status === 'down' ? 'Нет связи' : 'Нет данных', `${Math.round(vpn.latency_ms || 0)} мс · потери ${vpn.packet_loss || 0}% · handshake ${vpn.handshake_age_seconds || 0} с`, vpn.status !== 'ok'],
+    ['VPN', vpn.status === 'ok' ? 'Стабильно' : vpn.status === 'degraded' ? 'Есть задержки' : vpn.status === 'down' ? 'Нет связи' : 'Нет данных', vpnDetails, vpn.status !== 'ok'],
     ['SSD', ssd.status === 'passed' ? 'SMART пройден' : 'Нужна проверка', `${ssd.temperature_c || 0} °C · переназначено блоков: ${ssd.reallocated_sectors || 0} · свободно ${humanBytes(health.disk_free)}`, ssd.status !== 'passed' || Number(ssd.reallocated_sectors) > 0],
     ['Резервная копия', backup.status === 'ok' ? 'Создана' : 'Ожидается', backup.created_at ? `${new Date(backup.created_at).toLocaleString('ru-RU')} · ${humanBytes(backup.size)}` : 'Будет создана автоматически', backup.status !== 'ok'],
     ['База данных', health.database_integrity === 'ok' ? 'Исправна' : 'Ошибка проверки', 'Автокопия раз в сутки · хранится 7 последних', health.database_integrity !== 'ok'],
@@ -1126,6 +1209,13 @@ async function loadTelegram() {
   container.replaceChildren(emptyState('Проверяем Telegram…'));
   try {
     const status = await api('/api/telegram/status');
+    const usersSection = $('#telegram-users-section');
+    usersSection.hidden = !status.paired;
+    if (status.paired) void loadTelegramUsers();
+    else {
+      $('#telegram-users-list').replaceChildren();
+      $('#telegram-invite-result').replaceChildren();
+    }
     container.replaceChildren();
     const header = element('div', 'integration-status');
     header.append(element('span', 'brand-mark', 'T'));
@@ -1180,6 +1270,93 @@ async function loadTelegram() {
   } catch (error) { container.replaceChildren(emptyState('Telegram недоступен', error.message, true)); }
 }
 $('#refresh-telegram').addEventListener('click', loadTelegram);
+
+async function loadTelegramUsers() {
+  const list = $('#telegram-users-list');
+  const errorNode = $('#telegram-users-error');
+  errorNode.hidden = true;
+  list.replaceChildren(emptyState('Загружаем пользователей…'));
+  try {
+    const data = await api('/api/telegram/users');
+    const users = [];
+    if (data.owner) users.push(data.owner);
+    users.push(...(data.viewers || []));
+    list.replaceChildren();
+    if (!users.length) {
+      list.append(emptyState('Пользователей пока нет', 'Сначала подключите Telegram-бота.'));
+      return;
+    }
+    users.forEach((user) => {
+      const row = element('article', 'telegram-user-row');
+      const detail = element('div', 'telegram-user-detail');
+      const handle = /^[A-Za-z][A-Za-z0-9_]{4,31}$/.test(user.username || '')
+        ? `@${user.username}`
+        : user.username ? `Имя: ${user.username}` : 'Имя не сохранено';
+      detail.append(
+        element('strong', '', handle),
+        element('span', 'meta', user.role === 'owner' ? 'Владелец' : 'Ограниченный доступ'),
+        element('span', 'meta', `Telegram ID: ${user.telegram_id}`),
+      );
+      row.append(detail);
+      if (user.role === 'viewer') {
+        const revoke = element('button', 'danger-button', 'Отозвать доступ');
+        revoke.type = 'button';
+        revoke.addEventListener('click', async () => {
+          if (!window.confirm(`Отозвать доступ у ${handle}?`)) return;
+          revoke.disabled = true;
+          try {
+            await api(`/api/telegram/users/${encodeURIComponent(user.telegram_id)}`, {
+              method: 'DELETE', headers: {'X-HomeNode-Request': '1'},
+            });
+            toast(`Доступ отозван у ${handle}`);
+            await loadTelegramUsers();
+          } catch (error) {
+            toast(`Не удалось отозвать доступ: ${error.message}`);
+            revoke.disabled = false;
+          }
+        });
+        row.append(revoke);
+      }
+      list.append(row);
+    });
+  } catch (error) {
+    list.replaceChildren();
+    errorNode.textContent = `Не удалось загрузить пользователей: ${error.message}`;
+    errorNode.hidden = false;
+  }
+}
+
+$('#refresh-telegram-users').addEventListener('click', loadTelegramUsers);
+$('#create-viewer-invite').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  const result = $('#telegram-invite-result');
+  const errorNode = $('#telegram-users-error');
+  button.disabled = true;
+  errorNode.hidden = true;
+  try {
+    const invite = await api('/api/telegram/invites', {
+      method: 'POST', headers: {'X-HomeNode-Request': '1'},
+    });
+    const block = element('div', 'pairing-code');
+    block.append(element('strong', '', 'Одноразовый код приглашения'));
+    block.append(element('code', '', invite.code));
+    const expires = new Date(invite.expires_at);
+    block.append(element('p', '', `Передайте код нужному человеку. Он действует до ${Number.isNaN(expires.getTime()) ? 'истечения 3 часов' : expires.toLocaleString('ru-RU')}. Пользователь должен написать боту /join ${invite.code}.`));
+    const copy = element('button', 'secondary-button', 'Скопировать код');
+    copy.type = 'button';
+    copy.addEventListener('click', async () => {
+      await safeCopy(invite.code);
+      toast('Код скопирован');
+    });
+    block.append(copy);
+    result.replaceChildren(block);
+  } catch (error) {
+    errorNode.textContent = `Не удалось создать приглашение: ${error.message}`;
+    errorNode.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+});
 
 async function loadAnimeWatcherSetting() {
   const toggle = $('#anime-watcher-toggle');
@@ -1247,7 +1424,7 @@ loadStatus();
 loadRecentLibrary();
 loadDownloads(true);
 if (isAppleWebKit && 'serviceWorker' in navigator && location.protocol === 'https:') {
-  navigator.serviceWorker.register('/sw.js?v=20261018-2').catch(() => {});
+  navigator.serviceWorker.register('/sw.js?v=20261116-2').catch(() => {});
 }
 if (isAppleWebKit && !navigator.standalone && !localStorage.getItem('homenode-ios-install-dismissed')) {
   $('#ios-install-hint').hidden = false;

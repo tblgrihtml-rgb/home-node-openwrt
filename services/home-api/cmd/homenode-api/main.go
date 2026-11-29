@@ -36,6 +36,8 @@ func main() {
 		AppURL: cfg.TelegramAppURL, InternalURL: cfg.HomeNodeInternalURL,
 		APIUser: cfg.APIUsername, APIPassword: cfg.APIPassword,
 		BindAddress:       cfg.VPNBindAddress,
+		MovieDir:          cfg.MovieDownloadDir,
+		AnimeDir:          cfg.AnimeDownloadDir,
 		MusicDir:          cfg.MusicDownloadDir,
 		MacFilesPrefix:    cfg.TelegramMacFilesPrefix,
 		RouterFilesPrefix: cfg.TelegramRouterFilesPrefix,

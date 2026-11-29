@@ -112,7 +112,7 @@ func TestNewestDownloadsFirstAndStateLabels(t *testing.T) {
 	if ordered[0].ID != 2 || ordered[1].ID != 3 || ordered[2].ID != 1 {
 		t.Fatalf("download order = %#v; want newest first", ordered)
 	}
-	if downloadStateLabel(ordered[0]) != "скачивается" || downloadStateLabel(ordered[1]) != "готово" || downloadStateLabel(ordered[2]) != "пауза" {
+	if downloadStateLabel(ordered[0]) != "скачивается" || downloadStateLabel(ordered[1]) != "готово" || downloadStateLabel(ordered[2]) != "на паузе" {
 		t.Fatalf("unexpected state labels: %q, %q, %q", downloadStateLabel(ordered[0]), downloadStateLabel(ordered[1]), downloadStateLabel(ordered[2]))
 	}
 }

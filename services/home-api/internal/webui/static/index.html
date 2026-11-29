@@ -11,7 +11,7 @@
   <link rel="manifest" href="/manifest.webmanifest?v=20260930-5">
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png?v=20260930-5">
   <script src="/theme.js?v=20260930-5"></script>
-  <link rel="stylesheet" href="/styles.css?v=20261019-1">
+  <link rel="stylesheet" href="/styles.css?v=20261116-2">
 </head>
 <body>
   <div class="app-shell">
@@ -22,13 +22,12 @@
       </a>
       <nav class="side-nav">
         <button class="nav-item active" data-view="search"><img src="/icons/search.svg" alt="">Поиск</button>
-        <button class="nav-item" data-view="library"><img src="/icons/library.svg" alt="">Видео</button>
         <button class="nav-item" data-view="manga"><img src="/icons/library.svg" alt="">Манга</button>
+        <button class="nav-item" data-view="library"><img src="/icons/library.svg" alt="">Видео</button>
         <button class="nav-item" data-view="music"><img src="/icons/music.svg" alt="">Музыка</button>
         <button class="nav-item" data-view="downloads"><img src="/icons/download.svg" alt="">Загрузки <span id="download-count" class="nav-count" hidden></span></button>
         <button class="nav-item" data-view="history"><img src="/icons/history.svg" alt="">История</button>
         <button class="nav-item" data-view="devices"><img src="/icons/devices.svg" alt="">Устройства</button>
-        <button class="nav-item" data-view="telegram"><img src="/icons/bot.svg" alt="">Telegram</button>
       </nav>
       <div class="sidebar-footer">
         <div id="disk-status" class="disk-status"><span class="status-dot"></span><span>Подключение…</span></div>
@@ -84,6 +83,15 @@
             <label>Минимум сидов<input id="filter-seeds" type="number" min="0" max="99999" inputmode="numeric" value="0"></label>
             <button id="reset-filters" type="button" class="text-button">Сбросить</button>
           </div>
+          <form id="manual-download-form" class="manual-download-form">
+            <div><strong>Добавить свою раздачу</strong><span>Вставьте magnet-ссылку или выберите файл .torrent (до 8 МБ).</span></div>
+            <input id="manual-magnet" type="text" inputmode="url" placeholder="magnet:?xt=urn:btih:…" aria-label="Magnet-ссылка" autocomplete="off">
+            <label class="manual-torrent-file">Файл .torrent<input id="manual-torrent" type="file" accept=".torrent,application/x-bittorrent"></label>
+            <select id="manual-category" aria-label="Папка загрузки">
+              <option value="movies">Фильмы</option><option value="anime">Аниме</option><option value="music">Музыка</option>
+            </select>
+            <button type="submit" class="secondary-button">Добавить</button>
+          </form>
           <div id="ios-install-hint" class="ios-install-hint" hidden>
             <div><strong>Установить HomeNode на iPhone</strong><span>В Safari нажмите «Поделиться» → «На экран Домой».</span></div>
             <button id="dismiss-ios-install" type="button" aria-label="Скрыть">×</button>
@@ -176,7 +184,7 @@
       <section id="view-telegram" class="view">
         <div class="page-heading">
           <div><p class="eyebrow">Удалённое управление</p><h1>Telegram</h1><p class="lead">Поиск, медиатека и загрузки прямо в личном чате.</p></div>
-          <button id="refresh-telegram" class="icon-button" title="Обновить"><img src="/icons/refresh.svg" alt="Обновить"></button>
+          <div class="page-heading-actions"><button class="secondary-button" type="button" data-go="devices">← Устройства</button><button id="refresh-telegram" class="icon-button" title="Обновить"><img src="/icons/refresh.svg" alt="Обновить"></button></div>
         </div>
         <section class="content-section integration-card anime-watcher-setting" aria-labelledby="anime-watcher-title">
           <div class="watcher-setting-copy">
@@ -190,6 +198,21 @@
           </label>
           <p id="anime-watcher-error" class="setting-error" role="status" hidden></p>
         </section>
+        <section id="telegram-users-section" class="content-section integration-card telegram-users-card" aria-labelledby="telegram-users-title" hidden>
+          <div class="watcher-setting-copy">
+            <p class="eyebrow">Доступ к боту</p>
+            <h2 id="telegram-users-title">Пользователи</h2>
+            <p class="lead">Приглашённый пользователь сможет искать только на RuTracker, управлять загрузками фильмов и музыки и пользоваться музыкой. Аниме, медиатека и сайт ему недоступны.</p>
+          </div>
+          <p class="telegram-users-note">Новый код действует 3 часа, используется один раз и заменяет предыдущий активный код. Пользователь вводит его в личном чате с ботом командой <code>/join КОД</code>.</p>
+          <div class="integration-actions">
+            <button id="create-viewer-invite" class="primary-button" type="button">Создать приглашение</button>
+            <button id="refresh-telegram-users" class="secondary-button" type="button">Обновить список</button>
+          </div>
+          <div id="telegram-invite-result"></div>
+          <p id="telegram-users-error" class="setting-error" role="status" hidden></p>
+          <div id="telegram-users-list" class="telegram-users-list"></div>
+        </section>
         <div id="telegram-card" class="integration-card">
           <div class="empty-state compact"><img src="/icons/bot.svg" alt=""><strong>Проверяем подключение…</strong></div>
         </div>
@@ -200,6 +223,19 @@
           <div><p class="eyebrow">Маршрутизация</p><h1>Устройства</h1><p class="lead">Для каждого устройства можно оставить обычный интернет, отправлять через VPN только Discord, YouTube и Telegram либо включить VPN целиком.</p></div>
           <button id="refresh-devices" class="icon-button" title="Обновить"><img src="/icons/refresh.svg" alt="Обновить"></button>
         </div>
+        <section class="content-section integration-card anime-watcher-setting adblock-setting" aria-labelledby="adblock-title">
+          <div class="watcher-setting-copy">
+            <p class="eyebrow">Защита сети</p>
+            <h2 id="adblock-title">Блокировка рекламы</h2>
+            <p class="lead">Включает или выключает Adblock-Fast на роутере для всей домашней сети.</p>
+          </div>
+          <label class="setting-toggle" for="adblock-toggle">
+            <input id="adblock-toggle" type="checkbox" disabled>
+            <span id="adblock-state">Проверяем…</span>
+          </label>
+          <p id="adblock-error" class="setting-error" role="status" hidden></p>
+        </section>
+        <div class="device-page-actions"><button class="secondary-button" type="button" data-go="telegram"><img src="/icons/bot.svg" alt="">Настройки Telegram-бота</button></div>
         <div class="routing-note"><span class="status-dot ok"></span><span>Торренты на роутере всегда используют обычный интернет. Режим устройства применяется в течение нескольких секунд; для выборочного режима DNS устройства должен проходить через роутер.</span></div>
         <div id="system-health" class="health-grid"></div>
         <div id="device-results" class="device-list"></div>
@@ -209,13 +245,12 @@
 
   <nav class="mobile-nav" aria-label="Основная навигация">
     <button class="mobile-nav-item active" data-view="search"><img src="/icons/search.svg" alt=""><span>Поиск</span></button>
-    <button class="mobile-nav-item" data-view="library"><img src="/icons/library.svg" alt=""><span>Видео</span></button>
     <button class="mobile-nav-item" data-view="manga"><img src="/icons/library.svg" alt=""><span>Манга</span></button>
+    <button class="mobile-nav-item" data-view="library"><img src="/icons/library.svg" alt=""><span>Видео</span></button>
     <button class="mobile-nav-item" data-view="music"><img src="/icons/music.svg" alt=""><span>Музыка</span></button>
     <button class="mobile-nav-item" data-view="downloads"><img src="/icons/download.svg" alt=""><span>Загрузки</span></button>
     <button class="mobile-nav-item" data-view="history"><img src="/icons/history.svg" alt=""><span>История</span></button>
     <button class="mobile-nav-item" data-view="devices"><img src="/icons/devices.svg" alt=""><span>Устройства</span></button>
-    <button class="mobile-nav-item" data-view="telegram"><img src="/icons/bot.svg" alt=""><span>Telegram</span></button>
   </nav>
   <dialog id="media-dialog" class="media-dialog">
     <div class="player-shell">
@@ -264,6 +299,6 @@
     </div>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script src="/app.js?v=20261019-1" defer></script>
+  <script src="/app.js?v=20261116-2" defer></script>
 </body>
 </html>

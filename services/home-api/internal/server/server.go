@@ -73,9 +73,12 @@ func New(cfg config.Config, anime *aniliberty.Client, tracker *rutracker.Client,
 	mux.Handle("PUT /api/watch-progress", s.auth(s.mutation(http.HandlerFunc(s.watchProgressUpdate))))
 	mux.Handle("GET /api/history", s.auth(http.HandlerFunc(s.history)))
 	mux.Handle("GET /api/devices", s.auth(http.HandlerFunc(s.devices)))
+	mux.Handle("GET /api/settings/adblock", s.auth(http.HandlerFunc(s.adblockSetting)))
+	mux.Handle("PUT /api/settings/adblock", s.auth(s.mutation(http.HandlerFunc(s.adblockSetting))))
 	mux.Handle("POST /api/devices/{mac}/vpn", s.auth(s.mutation(http.HandlerFunc(s.deviceVPN))))
 	mux.Handle("DELETE /api/devices/{mac}/vpn", s.auth(s.mutation(http.HandlerFunc(s.deviceVPN))))
 	mux.Handle("GET /api/downloads", s.auth(http.HandlerFunc(s.downloads)))
+	mux.Handle("POST /api/downloads/add", s.auth(s.mutation(http.HandlerFunc(s.addManualDownload))))
 	mux.Handle("POST /api/downloads/{torrentID}/start", s.auth(s.mutation(http.HandlerFunc(s.downloadStart))))
 	mux.Handle("POST /api/downloads/{torrentID}/stop", s.auth(s.mutation(http.HandlerFunc(s.downloadStop))))
 	mux.Handle("DELETE /api/downloads/{torrentID}/data", s.auth(s.mutation(http.HandlerFunc(s.downloadDeleteData))))
@@ -88,6 +91,9 @@ func New(cfg config.Config, anime *aniliberty.Client, tracker *rutracker.Client,
 	mux.Handle("GET /api/tracker/search", s.auth(http.HandlerFunc(s.trackerSearch)))
 	mux.Handle("POST /api/tracker/download", s.auth(s.mutation(http.HandlerFunc(s.trackerDownload))))
 	mux.Handle("GET /api/telegram/status", s.auth(http.HandlerFunc(s.telegramStatus)))
+	mux.Handle("GET /api/telegram/users", s.auth(http.HandlerFunc(s.telegramUsers)))
+	mux.Handle("POST /api/telegram/invites", s.auth(s.mutation(http.HandlerFunc(s.telegramInvite))))
+	mux.Handle("DELETE /api/telegram/users/{telegramID}", s.auth(s.mutation(http.HandlerFunc(s.telegramRevokeUser))))
 	mux.Handle("GET /api/settings/anime-watcher", s.auth(http.HandlerFunc(s.animeWatcherSetting)))
 	mux.Handle("PUT /api/settings/anime-watcher", s.auth(s.mutation(http.HandlerFunc(s.animeWatcherSetting))))
 	mux.Handle("POST /api/telegram/pairing", s.auth(s.mutation(http.HandlerFunc(s.telegramPairing))))
@@ -219,7 +225,24 @@ func (s *Server) downloadControl(w http.ResponseWriter, r *http.Request, action 
 		err = s.transmission.Remove(r.Context(), id, false)
 	case "remove-data":
 		// Это отдельное действие с явным подтверждением в интерфейсе: задача и файлы удаляются.
+		layout, layoutErr := s.transmission.Layout(r.Context(), id)
+		if layoutErr != nil {
+			s.logger.Warn("load torrent layout before deleting data", "id", id, "error", layoutErr)
+		}
 		err = s.transmission.Remove(r.Context(), id, true)
+		if err == nil && layoutErr == nil {
+			sidecars, directories, cleanupErr := cleanupTorrentAppleDouble(layout, s.cfg.MediaRoot, []string{
+				s.cfg.AnimeDownloadDir,
+				s.cfg.MovieDownloadDir,
+				s.cfg.MusicDownloadDir,
+				s.cfg.MangaDir,
+			})
+			if cleanupErr != nil {
+				s.logger.Warn("clean torrent AppleDouble leftovers", "id", id, "error", cleanupErr)
+			} else if sidecars > 0 || directories > 0 {
+				s.logger.Info("cleaned torrent leftovers", "id", id, "sidecars", sidecars, "directories", directories)
+			}
+		}
 	default:
 		err = errors.New("unknown download action")
 	}
@@ -338,16 +361,21 @@ func (s *Server) animeRelease(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) animeDownload(w http.ResponseWriter, r *http.Request) {
 	var input struct {
-		ReleaseID    int64  `json:"release_id"`
-		TorrentID    int64  `json:"torrent_id"`
-		Title        string `json:"title"`
-		ExpectedHash string `json:"expected_hash"`
+		ReleaseID      int64   `json:"release_id"`
+		TorrentID      int64   `json:"torrent_id"`
+		Title          string  `json:"title"`
+		ExpectedHash   string  `json:"expected_hash"`
+		EpisodeOrdinal float64 `json:"episode_ordinal"`
 	}
 	if !decodeJSON(w, r, &input) {
 		return
 	}
 	if input.ReleaseID <= 0 || input.TorrentID <= 0 {
 		writeError(w, http.StatusBadRequest, "Некорректные данные торрента")
+		return
+	}
+	if input.EpisodeOrdinal < 0 {
+		writeError(w, http.StatusBadRequest, "Некорректный номер серии")
 		return
 	}
 	torrents, err := s.anime.Torrents(r.Context(), input.ReleaseID)
@@ -399,6 +427,22 @@ func (s *Server) animeDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeError(w, http.StatusNotFound, "Торрент не найден")
+		return
+	}
+	if input.EpisodeOrdinal > 0 {
+		if input.ExpectedHash == "" {
+			writeError(w, http.StatusBadRequest, "Для выборочной загрузки серии нужен закреплённый хеш торрента")
+			return
+		}
+		result, status, err := s.addSelectedAnimeEpisode(r.Context(), *selected, input.ExpectedHash, input.EpisodeOrdinal)
+		if err != nil {
+			writeError(w, status, err.Error())
+			return
+		}
+		s.trackNewDownload(r.Context(), result)
+		s.organizeTorrent(result, input.Title, s.cfg.AnimeDownloadDir)
+		_ = s.store.Log(r.Context(), "aniliberty", "download", strconv.FormatInt(selected.ID, 10), input.Title)
+		writeJSON(w, http.StatusAccepted, result)
 		return
 	}
 	result, err := s.transmission.AddMagnet(r.Context(), selected.Magnet, s.cfg.AnimeDownloadDir)

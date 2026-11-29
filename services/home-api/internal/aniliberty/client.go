@@ -217,6 +217,36 @@ func (c *Client) Torrents(ctx context.Context, releaseID int64) ([]Torrent, erro
 	return torrents, nil
 }
 
+// TorrentFile fetches metadata before Transmission starts downloading payload files.
+func (c *Client) TorrentFile(ctx context.Context, torrentID int64) ([]byte, error) {
+	if torrentID <= 0 {
+		return nil, errors.New("invalid torrent id")
+	}
+	c.rateLimit()
+	path := "/anime/torrents/" + strconv.FormatInt(torrentID, 10) + "/file"
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "HomeNode/0.1 (+local home server)")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("AniLiberty torrent file request: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("AniLiberty torrent file returned HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) < 10 || len(data) > 8<<20 {
+		return nil, errors.New("invalid AniLiberty torrent file size")
+	}
+	return data, nil
+}
+
 func (c *Client) ReleaseDetails(ctx context.Context, releaseID int64) (ReleaseDetails, error) {
 	if releaseID <= 0 {
 		return ReleaseDetails{}, errors.New("invalid release id")

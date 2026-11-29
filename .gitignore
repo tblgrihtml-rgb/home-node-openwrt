@@ -1,4 +1,5 @@
 # Local credentials and device configuration
+.DS_Store
 .env
 .env.*
 *.key

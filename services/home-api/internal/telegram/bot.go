@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strconv"
@@ -32,6 +33,8 @@ type Config struct {
 	APIUser           string
 	APIPassword       string
 	BindAddress       string
+	MovieDir          string
+	AnimeDir          string
 	MusicDir          string
 	MacFilesPrefix    string
 	RouterFilesPrefix string
@@ -50,6 +53,28 @@ type Pairing struct {
 	ExpiresAt string `json:"expires_at"`
 }
 
+type animeSearchItem struct {
+	id, year, episodes                int64
+	title, english, alternative, kind string
+	ongoing                           bool
+}
+
+type trackerSearchItem struct {
+	id              int64
+	seeds, leechers int
+	title, forum    string
+	size            string
+}
+
+type searchSnapshot struct {
+	query        string
+	anime        []animeSearchItem
+	tracker      []trackerSearchItem
+	animeError   string
+	trackerError string
+	expiresAt    time.Time
+}
+
 type Bot struct {
 	cfg    Config
 	api    *apiClient
@@ -57,21 +82,26 @@ type Bot struct {
 	store  *store.Store
 	logger *slog.Logger
 
-	mu              sync.RWMutex
-	connected       bool
-	botUsername     string
-	pairingCode     string
-	pairingExpires  time.Time
-	pairingAttempts int
-	awaitingSearch  bool
-	titleCache      map[string]string
+	mu                   sync.RWMutex
+	connected            bool
+	botUsername          string
+	pairingCode          string
+	pairingExpires       time.Time
+	pairingAttempts      int
+	viewerInviteCode     string
+	viewerInviteExpires  time.Time
+	viewerInviteAttempts int
+	awaitingSearch       map[int64]bool
+	titleCache           map[string]string
+	searchCache          map[uint32]searchSnapshot
+	searchSequence       uint32
 }
 
 func New(cfg Config, database *store.Store, logger *slog.Logger) *Bot {
 	return &Bot{
 		cfg: cfg, api: newAPIClient(cfg.APIBaseURL, cfg.Token, cfg.BindAddress, cfg.MacFilesPrefix, cfg.RouterFilesPrefix),
 		local: newLocalClient(cfg.InternalURL, cfg.APIUser, cfg.APIPassword),
-		store: database, logger: logger, titleCache: make(map[string]string),
+		store: database, logger: logger, titleCache: make(map[string]string), searchCache: make(map[uint32]searchSnapshot), awaitingSearch: make(map[int64]bool),
 	}
 }
 
@@ -107,11 +137,24 @@ func (b *Bot) CreatePairingCode(ctx context.Context) (Pairing, error) {
 }
 
 func (b *Bot) Unpair(ctx context.Context) error {
+	owner, paired, _ := b.store.TelegramOwner(ctx)
+	viewers, _ := b.store.TelegramViewers(ctx)
 	if err := b.store.ClearTelegramOwner(ctx); err != nil {
 		return err
 	}
+	if paired {
+		if err := b.api.setCommandsForChat(ctx, owner.ChatID, true); err != nil {
+			b.logger.Warn("reset unpaired Telegram commands", "error", err)
+		}
+	}
+	for _, viewer := range viewers {
+		if err := b.api.setCommandsForChat(ctx, viewer.ChatID, true); err != nil {
+			b.logger.Warn("reset cleared viewer Telegram commands", "error", err)
+		}
+	}
 	b.mu.Lock()
-	b.awaitingSearch, b.pairingCode = false, ""
+	b.awaitingSearch = make(map[int64]bool)
+	b.pairingCode, b.viewerInviteCode = "", ""
 	b.mu.Unlock()
 	return nil
 }
@@ -176,26 +219,48 @@ func (b *Bot) Run(ctx context.Context) {
 	_ = b.api.call(ctx, "deleteWebhook", map[string]any{"drop_pending_updates": false}, nil)
 	_ = b.api.call(ctx, "setMyCommands", map[string]any{"commands": []map[string]string{
 		{"command": "start", "description": "Главное меню"},
-		{"command": "search", "description": "Найти аниме или фильм"},
+		{"command": "search", "description": "Найти фильм в RuTracker"},
 		{"command": "downloads", "description": "Управление загрузками"},
-		{"command": "library", "description": "Медиатека"},
-		{"command": "music", "description": "Музыка из Telegram"},
-		{"command": "app", "description": "Открыть Home Node"},
+		{"command": "music", "description": "Музыка"},
+		{"command": "disk", "description": "Занятое место на SSD"},
+		{"command": "join", "description": "Ввести код приглашения"},
 		{"command": "help", "description": "Справка"},
 	}}, nil)
+	if owner, paired, err := b.store.TelegramOwner(ctx); err == nil && paired {
+		if err := b.api.setCommandsForChat(ctx, owner.ChatID, false); err != nil {
+			b.logger.Warn("set owner Telegram commands", "error", err)
+		}
+	}
+	if viewers, err := b.store.TelegramViewers(ctx); err == nil {
+		for _, viewer := range viewers {
+			if err := b.api.setCommandsForChat(ctx, viewer.ChatID, true); err != nil {
+				b.logger.Warn("set restricted Telegram commands", "error", err)
+			}
+		}
+	}
 	b.logger.Info("Telegram bot started", "username", me.Username)
 	go b.watchDownloads(ctx)
 	go b.watchAnimeEpisodes(ctx)
 
 	offset, _ := b.store.TelegramOffset(ctx)
 	backoff := time.Second
+	widgetUpdatesSupported := true
 	for ctx.Err() == nil {
 		var updates []Update
+		allowedUpdates := []string{"message", "callback_query"}
+		if widgetUpdatesSupported {
+			allowedUpdates = append(allowedUpdates, "widget_query")
+		}
 		err := b.api.call(ctx, "getUpdates", map[string]any{
-			"offset": offset, "timeout": 25,
-			"allowed_updates": []string{"message", "callback_query"},
+			"offset": offset, "timeout": 25, "allowed_updates": allowedUpdates,
 		}, &updates)
 		if err != nil {
+			message := strings.ToLower(err.Error())
+			if widgetUpdatesSupported && strings.Contains(message, "widget_query") && strings.Contains(message, "allowed_updates") {
+				widgetUpdatesSupported = false
+				b.logger.Warn("Telegram API does not support widget_query updates; continuing without widget interactions")
+				continue
+			}
 			b.mu.Lock()
 			b.connected = false
 			b.mu.Unlock()
@@ -290,7 +355,12 @@ func (b *Bot) watchAnimeEpisodes(ctx context.Context) {
 			}
 			for _, episode := range details.Episodes {
 				if episode.Ordinal < previous.Ordinal {
-					continue
+					// Keep checking offers that were waiting for a usable torrent.
+					// The release cursor may have advanced past them meanwhile.
+					existing, lookupErr := b.store.TelegramAnimeOffer(ctx, item.ReleaseID, episode.ID)
+					if lookupErr != nil || (existing.Status != "waiting" && existing.Status != "pending") {
+						continue
+					}
 				}
 				present, _ := episodeFilePresent(item.Files, episode.Ordinal)
 				if present {
@@ -302,10 +372,7 @@ func (b *Bot) watchAnimeEpisodes(ctx context.Context) {
 					continue
 				}
 				if len(choices) == 0 {
-					existing, lookupErr := b.store.TelegramAnimeOffer(ctx, item.ReleaseID, episode.ID)
-					if lookupErr == nil && existing.Status != "pending" {
-						continue
-					}
+					_, lookupErr := b.store.TelegramAnimeOffer(ctx, item.ReleaseID, episode.ID)
 					if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
 						b.logger.Warn("load waiting anime episode offer", "release_id", item.ReleaseID, "error", lookupErr)
 						continue
@@ -373,8 +440,12 @@ type animeTorrentChoice struct {
 func selectAnimeTorrentChoices(torrents []aniliberty.Torrent, episode float64, limit int) []animeTorrentChoice {
 	choices := make([]animeTorrentChoice, 0, limit)
 	seen := make(map[string]bool)
+	matcher := torrentIncludesEpisode
+	if _, ok := selectAnimeTorrentMatching(torrents, episode, matcher); !ok {
+		matcher = torrentCoversEpisode
+	}
 	for len(choices) < limit {
-		torrent, ok := selectNextAnimeTorrent(torrents, episode, seen)
+		torrent, ok := selectNextAnimeTorrent(torrents, episode, seen, matcher)
 		if !ok {
 			break
 		}
@@ -393,15 +464,15 @@ func selectAnimeTorrentChoices(torrents []aniliberty.Torrent, episode float64, l
 	return choices
 }
 
-func selectNextAnimeTorrent(torrents []aniliberty.Torrent, episode float64, excluded map[string]bool) (aniliberty.Torrent, bool) {
+func selectNextAnimeTorrent(torrents []aniliberty.Torrent, episode float64, excluded map[string]bool, matcher func(string, float64) bool) (aniliberty.Torrent, bool) {
 	filtered := make([]aniliberty.Torrent, 0, len(torrents))
 	for _, torrent := range torrents {
 		hash, valid := aniliberty.MagnetInfoHash(torrent.Magnet)
-		if valid && !excluded[hash] && torrentIncludesEpisode(torrent.Label, episode) {
+		if valid && !excluded[hash] && matcher(torrent.Label, episode) {
 			filtered = append(filtered, torrent)
 		}
 	}
-	return selectAnimeTorrent(filtered, episode)
+	return selectAnimeTorrentMatching(filtered, episode, matcher)
 }
 
 func (b *Bot) sendAnimeEpisodeOffer(ctx context.Context, chatID int64, offer store.TelegramAnimeOffer, choices []animeTorrentChoice) error {
@@ -415,6 +486,9 @@ func (b *Bot) sendAnimeEpisodeOffer(ctx context.Context, chatID int64, offer sto
 		if text == "" {
 			text = "Раздача"
 		}
+		if !torrentIncludesEpisode(choice.Label, offer.Ordinal) {
+			text = "Пакет · " + text
+		}
 		if choice.Size > 0 {
 			text += fmt.Sprintf(" · %.0f МБ", float64(choice.Size)/(1024*1024))
 		}
@@ -424,9 +498,9 @@ func (b *Bot) sendAnimeEpisodeOffer(ctx context.Context, chatID int64, offer sto
 	rows = append(rows, []InlineKeyboardButton{{Text: "Пропустить", CallbackData: fmt.Sprintf("ei:%d", offer.ID)}})
 	message := fmt.Sprintf("🆕 <b>Вышла новая серия</b>\n%s\n%s", html.EscapeString(offer.Title), html.EscapeString(label))
 	if len(choices) > 0 {
-		message += "\n\nВыбери раздачу для загрузки или пропусти уведомление."
+		message += "\n\nВыбери раздачу для загрузки или пропусти уведомление. Из пакета будет загружен только файл этой серии."
 	} else {
-		message += "\n\nПока доступен только торрент с несколькими сериями — чтобы не скачать дубли, я его не добавляю. Проверю снова завтра и пришлю варианты, когда появится отдельная серия."
+		message += "\n\nПока нет подходящей раздачи. Проверю снова завтра и пришлю варианты, когда они появятся."
 	}
 	_, err := b.api.sendPersistentMessage(ctx, chatID, message, InlineKeyboardMarkup{Rows: rows})
 	return err
@@ -503,11 +577,15 @@ func selectAnimeTorrentByHash(torrents []aniliberty.Torrent, episode float64, ex
 }
 
 func selectAnimeTorrent(torrents []aniliberty.Torrent, episode float64) (aniliberty.Torrent, bool) {
+	return selectAnimeTorrentMatching(torrents, episode, torrentIncludesEpisode)
+}
+
+func selectAnimeTorrentMatching(torrents []aniliberty.Torrent, episode float64, matcher func(string, float64) bool) (aniliberty.Torrent, bool) {
 	bestRank, bestSeeders := -1, -1
 	var best aniliberty.Torrent
 	for _, torrent := range torrents {
 		magnetHash, validHash := aniliberty.MagnetInfoHash(torrent.Magnet)
-		if torrent.ID <= 0 || !validHash || !torrentIncludesEpisode(torrent.Label, episode) {
+		if torrent.ID <= 0 || !validHash || !matcher(torrent.Label, episode) {
 			continue
 		}
 		if torrent.Hash != "" {
@@ -545,24 +623,32 @@ func selectAnimeTorrent(torrents []aniliberty.Torrent, episode float64) (anilibe
 }
 
 func torrentIncludesEpisode(label string, episode float64) bool {
+	first, last, ok := torrentEpisodeBounds(label)
+	return ok && first == episode && last == episode
+}
+
+func torrentCoversEpisode(label string, episode float64) bool {
+	first, last, ok := torrentEpisodeBounds(label)
+	return ok && first <= episode && episode <= last
+}
+
+func torrentEpisodeBounds(label string) (float64, float64, bool) {
 	match := torrentEpisodeRange.FindStringSubmatch(strings.TrimSpace(label))
 	if len(match) < 2 {
-		return false
+		return 0, 0, false
 	}
 	first, err := strconv.ParseFloat(match[1], 64)
 	if err != nil {
-		return false
+		return 0, 0, false
 	}
 	last := first
 	if len(match) > 2 && match[2] != "" {
 		last, err = strconv.ParseFloat(match[2], 64)
 		if err != nil {
-			return false
+			return 0, 0, false
 		}
 	}
-	// Automatic updates must only enqueue a torrent for this exact episode.
-	// A season pack such as [1-12] contains the episode but duplicates older ones.
-	return first == episode && last == episode
+	return first, last, true
 }
 
 func (b *Bot) watchDownloads(ctx context.Context) {
@@ -635,6 +721,10 @@ func classifyDownload(previous store.TelegramDownloadState, known bool, item tra
 }
 
 func (b *Bot) handleUpdate(ctx context.Context, update Update) {
+	if update.WidgetQuery != nil {
+		b.handleWidgetQuery(ctx, update.WidgetQuery)
+		return
+	}
 	if update.Message != nil && update.Message.From != nil {
 		b.handleMessage(ctx, update.Message)
 		return
@@ -644,18 +734,120 @@ func (b *Bot) handleUpdate(ctx context.Context, update Update) {
 	}
 }
 
+type widgetActionRequest struct {
+	Action string `json:"action"`
+	Query  string `json:"query,omitempty"`
+}
+
+func (b *Bot) handleWidgetQuery(ctx context.Context, query *WidgetQuery) {
+	if query == nil {
+		return
+	}
+	// In production Home Node widgets are only sent to the paired owner's DM.
+	// Reject inline/group queries before any action is dispatched.
+	if query.Chat == nil || query.Chat.Type != "private" || query.From.ID == 0 ||
+		query.Chat.ID == 0 || !b.authorized(ctx, query.From.ID, query.Chat.ID) {
+		_ = b.api.answerWidgetQuery(ctx, query.ID, `{"ok":false,"error":"forbidden"}`)
+		return
+	}
+	if query.ID == "" || len(query.Data) == 0 || len(query.Data) > 64 {
+		_ = b.api.answerWidgetQuery(ctx, query.ID, `{"ok":false,"error":"invalid_request"}`)
+		return
+	}
+	request := widgetActionRequest{}
+	if err := json.Unmarshal([]byte(query.Data), &request); err != nil || request.Action == "" {
+		parts := strings.SplitN(query.Data, ":", 2)
+		request.Action = parts[0]
+		if len(parts) == 2 {
+			request.Query = parts[1]
+		}
+	}
+	if !validWidgetAction(request.Action) {
+		_ = b.api.answerWidgetQuery(ctx, query.ID, `{"ok":false,"error":"unsupported_action"}`)
+		return
+	}
+	if b.accessRole(ctx, query.From.ID, query.Chat.ID) == telegramRoleViewer && request.Action == "library" {
+		_ = b.api.answerWidgetQuery(ctx, query.ID, `{"ok":false,"error":"forbidden"}`)
+		return
+	}
+	response, _ := json.Marshal(map[string]any{"ok": true, "action": request.Action})
+	// Acknowledge first: Telegram requires the query to be answered within 15s;
+	// some allowed actions (notably search) perform network requests.
+	if err := b.api.answerWidgetQuery(ctx, query.ID, string(response)); err != nil {
+		b.logger.Warn("answer Telegram widget query", "error", err)
+	}
+	b.dispatchWidgetAction(ctx, query.Chat.ID, request)
+}
+
+func validWidgetAction(action string) bool {
+	switch action {
+	case "home", "search", "downloads", "library", "music", "disk":
+		return true
+	default:
+		return false
+	}
+}
+
+func (b *Bot) dispatchWidgetAction(ctx context.Context, chatID int64, request widgetActionRequest) {
+	role := b.accessRole(ctx, chatID, chatID)
+	if role == "viewer" && request.Action == "library" {
+		return
+	}
+	switch request.Action {
+	case "home":
+		b.mainMenu(ctx, chatID)
+	case "search":
+		query := strings.TrimSpace(request.Query)
+		if query == "" {
+			b.mu.Lock()
+			b.awaitingSearch[chatID] = true
+			b.mu.Unlock()
+			prompt := "🔍 Напишите название фильма для поиска в RuTracker."
+			if role == telegramRoleOwner {
+				prompt = "🔍 Напишите название аниме, фильма или сериала."
+			}
+			_ = b.api.sendMessage(ctx, chatID, prompt, cancelKeyboard())
+			return
+		}
+		b.search(ctx, chatID, query)
+	case "downloads":
+		b.showDownloads(ctx, chatID)
+	case "library":
+		b.showLibrary(ctx, chatID)
+	case "music":
+		b.showMusic(ctx, chatID, 0)
+	case "disk":
+		b.showDiskUsage(ctx, chatID)
+	}
+}
+
 func (b *Bot) handleMessage(ctx context.Context, message *Message) {
 	if message.Chat.Type != "private" {
 		return
 	}
 	text := strings.TrimSpace(message.Text)
-	if strings.HasPrefix(text, "/pair ") {
-		b.pair(ctx, message, strings.TrimSpace(strings.TrimPrefix(text, "/pair ")))
+	command, argument := splitCommand(text)
+	if command == "/pair" {
+		b.pair(ctx, message, argument)
+		return
+	}
+	if command == "/join" {
+		b.joinViewer(ctx, message, argument)
 		return
 	}
 	if !b.authorized(ctx, message.From.ID, message.Chat.ID) {
 		_ = b.api.sendMessage(ctx, message.Chat.ID,
 			"🔒 <b>Home Node не привязан</b>\n\nОткройте локальный интерфейс Home Node → Telegram и получите одноразовый код.", InlineKeyboardMarkup{})
+		return
+	}
+	if strings.HasPrefix(strings.ToLower(text), "magnet:?") {
+		b.addManualMagnet(ctx, message.Chat.ID, text)
+		return
+	}
+	if message.Document != nil && strings.EqualFold(filepath.Ext(message.Document.FileName), ".torrent") {
+		if err := b.addManualTorrent(ctx, message); err != nil {
+			b.sendError(ctx, message.Chat.ID, err)
+		}
 		return
 	}
 	if message.Audio != nil || message.Document != nil {
@@ -664,15 +856,15 @@ func (b *Bot) handleMessage(ctx context.Context, message *Message) {
 		}
 		return
 	}
-	command, argument := splitCommand(text)
+	role := b.accessRole(ctx, message.From.ID, message.Chat.ID)
 	switch command {
 	case "/start", "/help", "":
 		b.mu.RLock()
-		awaiting := b.awaitingSearch
+		awaiting := b.awaitingSearch[message.Chat.ID]
 		b.mu.RUnlock()
 		if command == "" && awaiting {
 			b.mu.Lock()
-			b.awaitingSearch = false
+			delete(b.awaitingSearch, message.Chat.ID)
 			b.mu.Unlock()
 			b.search(ctx, message.Chat.ID, text)
 			return
@@ -681,9 +873,13 @@ func (b *Bot) handleMessage(ctx context.Context, message *Message) {
 	case "/search":
 		if argument == "" {
 			b.mu.Lock()
-			b.awaitingSearch = true
+			b.awaitingSearch[message.Chat.ID] = true
 			b.mu.Unlock()
-			_ = b.api.sendMessage(ctx, message.Chat.ID, "🔍 Напишите название аниме, фильма или сериала.", cancelKeyboard())
+			prompt := "🔍 Отправьте название фильма для поиска в RuTracker, magnet-ссылку или файл .torrent."
+			if role == "owner" {
+				prompt = "🔍 Отправьте название аниме, фильма или сериала; также можно прислать magnet-ссылку или файл .torrent."
+			}
+			_ = b.api.sendMessage(ctx, message.Chat.ID, prompt, cancelKeyboard())
 			return
 		}
 		b.search(ctx, message.Chat.ID, argument)
@@ -693,10 +889,30 @@ func (b *Bot) handleMessage(ctx context.Context, message *Message) {
 		b.showLibrary(ctx, message.Chat.ID)
 	case "/music":
 		b.showMusic(ctx, message.Chat.ID, 0)
+	case "/disk", "/storage":
+		b.showDiskUsage(ctx, message.Chat.ID)
 	case "/app":
 		b.openApp(ctx, message.Chat.ID)
+	case "/invite":
+		if role != "owner" {
+			_ = b.api.sendMessage(ctx, message.Chat.ID, "⛔ Эта команда доступна только владельцу.", b.menuKeyboard(ctx, message.Chat.ID))
+			return
+		}
+		b.inviteViewer(ctx, message.Chat.ID)
+	case "/users":
+		if role != "owner" {
+			_ = b.api.sendMessage(ctx, message.Chat.ID, "⛔ Эта команда доступна только владельцу.", b.menuKeyboard(ctx, message.Chat.ID))
+			return
+		}
+		b.listViewers(ctx, message.Chat.ID)
+	case "/revoke":
+		if role != "owner" {
+			_ = b.api.sendMessage(ctx, message.Chat.ID, "⛔ Эта команда доступна только владельцу.", b.menuKeyboard(ctx, message.Chat.ID))
+			return
+		}
+		b.revokeViewer(ctx, message.Chat.ID, argument)
 	default:
-		_ = b.api.sendMessage(ctx, message.Chat.ID, "Не понял команду. Используйте меню ниже.", b.mainKeyboard())
+		_ = b.api.sendMessage(ctx, message.Chat.ID, "Не понял команду. Используйте меню ниже.", b.menuKeyboard(ctx, message.Chat.ID))
 	}
 }
 
@@ -730,6 +946,9 @@ func (b *Bot) pair(ctx context.Context, message *Message, code string) {
 		_ = b.api.sendMessage(ctx, message.Chat.ID, "Не удалось сохранить привязку.", InlineKeyboardMarkup{})
 		return
 	}
+	if err := b.api.setCommandsForChat(ctx, message.Chat.ID, false); err != nil {
+		b.logger.Warn("set owner Telegram commands", "error", err)
+	}
 	_ = b.api.sendMessage(ctx, message.Chat.ID, "✅ <b>Home Node подключён</b>\n\nТеперь можно искать медиа и управлять загрузками.", b.mainKeyboard())
 }
 
@@ -749,32 +968,61 @@ func (b *Bot) handleCallback(ctx context.Context, callback *CallbackQuery) {
 		switch parts[1] {
 		case "search":
 			b.mu.Lock()
-			b.awaitingSearch = true
+			b.awaitingSearch[chatID] = true
 			b.mu.Unlock()
-			_ = b.api.sendMessage(ctx, chatID, "🔍 Напишите название аниме, фильма или сериала.", cancelKeyboard())
+			prompt := "🔍 Напишите название фильма для поиска в RuTracker."
+			if b.accessRole(ctx, callback.From.ID, chatID) == telegramRoleOwner {
+				prompt = "🔍 Напишите название аниме, фильма или сериала."
+			}
+			_ = b.api.sendMessage(ctx, chatID, prompt, cancelKeyboard())
 		case "downloads":
 			b.showDownloads(ctx, chatID)
 		case "library":
-			b.showLibrary(ctx, chatID)
+			if b.accessRole(ctx, callback.From.ID, chatID) == telegramRoleOwner {
+				b.showLibrary(ctx, chatID)
+			}
 		case "music":
 			b.showMusic(ctx, chatID, 0)
-		case "app":
-			b.openApp(ctx, chatID)
+		case "disk":
+			b.showDiskUsage(ctx, chatID)
+		case "users":
+			if b.accessRole(ctx, callback.From.ID, chatID) == telegramRoleOwner {
+				b.listViewers(ctx, chatID)
+			}
 		case "home":
 			b.mainMenu(ctx, chatID)
 		}
+	case "sp":
+		if len(parts) != 3 {
+			return
+		}
+		id, idErr := strconv.ParseUint(parts[1], 10, 32)
+		page, pageOK := callbackIntAllowZero(parts, 2)
+		if idErr != nil || id == 0 || !pageOK || page > int64(^uint32(0)) {
+			return
+		}
+		snapshot, ok := b.searchSnapshot(uint32(id))
+		if !ok {
+			_ = b.api.sendMessage(ctx, chatID, "Результаты поиска устарели. Повторите поиск.", b.menuKeyboard(ctx, chatID))
+			return
+		}
+		b.showSearchPage(ctx, chatID, uint32(id), snapshot, int(page))
 	case "a":
-		if id, ok := callbackInt(parts, 1); ok {
-			b.showAnimeTorrents(ctx, chatID, id)
+		if b.accessRole(ctx, callback.From.ID, chatID) == telegramRoleOwner {
+			if id, ok := callbackInt(parts, 1); ok {
+				b.showAnimeTorrents(ctx, chatID, id)
+			}
 		}
 	case "t":
-		if releaseID, ok := callbackInt(parts, 1); ok {
-			if torrentID, ok := callbackInt(parts, 2); ok {
-				b.downloadAnime(ctx, chatID, releaseID, torrentID)
+		if b.accessRole(ctx, callback.From.ID, chatID) == telegramRoleOwner {
+			if releaseID, ok := callbackInt(parts, 1); ok {
+				if torrentID, ok := callbackInt(parts, 2); ok {
+					b.downloadAnime(ctx, chatID, releaseID, torrentID)
+				}
 			}
 		}
 	case "ep":
-		if len(parts) == 3 {
+		if b.accessRole(ctx, callback.From.ID, chatID) == telegramRoleOwner && len(parts) == 3 {
 			offerID, offerErr := strconv.ParseInt(parts[1], 10, 64)
 			slot, slotErr := strconv.Atoi(parts[2])
 			if offerErr == nil && slotErr == nil && offerID > 0 && slot >= 0 {
@@ -786,14 +1034,16 @@ func (b *Bot) handleCallback(ctx context.Context, callback *CallbackQuery) {
 			}
 		}
 	case "ei":
-		if offerID, err := strconv.ParseInt(strings.TrimPrefix(callback.Data, "ei:"), 10, 64); err == nil && offerID > 0 {
-			if err := b.store.SetTelegramAnimeOfferStatus(ctx, offerID, "dismissed"); err != nil {
-				b.logger.Warn("dismiss anime episode offer", "offer_id", offerID, "error", err)
-				b.api.answerCallback(ctx, callback.ID, "Не удалось пропустить")
-				return
-			}
-			if callback.Message != nil {
-				_ = b.api.deleteMessage(ctx, chatID, callback.Message.ID)
+		if b.accessRole(ctx, callback.From.ID, chatID) == telegramRoleOwner {
+			if offerID, err := strconv.ParseInt(strings.TrimPrefix(callback.Data, "ei:"), 10, 64); err == nil && offerID > 0 {
+				if err := b.store.SetTelegramAnimeOfferStatus(ctx, offerID, "dismissed"); err != nil {
+					b.logger.Warn("dismiss anime episode offer", "offer_id", offerID, "error", err)
+					b.api.answerCallback(ctx, callback.ID, "Не удалось пропустить")
+					return
+				}
+				if callback.Message != nil {
+					_ = b.api.deleteMessage(ctx, chatID, callback.Message.ID)
+				}
 			}
 		}
 	case "r":
@@ -844,6 +1094,9 @@ func (b *Bot) handleCallback(ctx context.Context, callback *CallbackQuery) {
 }
 
 func (b *Bot) downloadAnimeOffer(ctx context.Context, chatID, messageID, offerID int64, slot int) {
+	if b.accessRole(ctx, chatID, chatID) != telegramRoleOwner {
+		return
+	}
 	offer, err := b.store.TelegramAnimeOfferByID(ctx, offerID)
 	if err != nil || (offer.Status != "offered" && offer.Status != "pending") {
 		return
@@ -856,7 +1109,7 @@ func (b *Bot) downloadAnimeOffer(ctx context.Context, chatID, messageID, offerID
 	if err := b.store.SetTelegramAnimeOfferStatus(ctx, offer.ID, "downloading"); err != nil {
 		return
 	}
-	if err := b.local.downloadAnime(ctx, offer.ReleaseID, choice.ID, offer.Title, choice.Hash); err != nil {
+	if err := b.local.downloadAnime(ctx, offer.ReleaseID, choice.ID, offer.Title, choice.Hash, offer.Ordinal); err != nil {
 		_ = b.store.SetTelegramAnimeOfferStatus(ctx, offer.ID, "offered")
 		b.logger.Warn("queue anime episode from Telegram offer", "offer_id", offer.ID, "torrent_id", choice.ID, "error", err)
 		_ = b.api.sendMessage(ctx, chatID, "Не удалось добавить выбранную раздачу: "+html.EscapeString(err.Error()), InlineKeyboardMarkup{})
@@ -865,11 +1118,16 @@ func (b *Bot) downloadAnimeOffer(ctx context.Context, chatID, messageID, offerID
 	if err := b.store.SetTelegramAnimeOfferStatus(ctx, offer.ID, "queued"); err != nil {
 		b.logger.Warn("mark anime episode offer queued", "offer_id", offer.ID, "error", err)
 	}
-	if err := b.store.SetTelegramAnimeEpisode(ctx, store.TelegramAnimeEpisodeState{
-		ReleaseID: offer.ReleaseID, EpisodeID: offer.EpisodeID, Ordinal: offer.Ordinal,
-		Name: offer.Name, TorrentID: choice.ID, TorrentHash: choice.Hash,
-	}); err != nil {
-		b.logger.Warn("save selected anime torrent identity", "offer_id", offer.ID, "error", err)
+	previous, known, err := b.store.TelegramAnimeEpisode(ctx, offer.ReleaseID)
+	if err != nil {
+		b.logger.Warn("load anime release cursor after queuing", "offer_id", offer.ID, "error", err)
+	} else if !known || offer.Ordinal >= previous.Ordinal {
+		if err := b.store.SetTelegramAnimeEpisode(ctx, store.TelegramAnimeEpisodeState{
+			ReleaseID: offer.ReleaseID, EpisodeID: offer.EpisodeID, Ordinal: offer.Ordinal,
+			Name: offer.Name, TorrentID: choice.ID, TorrentHash: choice.Hash,
+		}); err != nil {
+			b.logger.Warn("save selected anime torrent identity", "offer_id", offer.ID, "error", err)
+		}
 	}
 	if messageID > 0 {
 		_ = b.api.deleteMessage(ctx, chatID, messageID)
@@ -879,23 +1137,73 @@ func (b *Bot) downloadAnimeOffer(ctx context.Context, chatID, messageID, offerID
 
 func (b *Bot) mainMenu(ctx context.Context, chatID int64) {
 	b.mu.Lock()
-	b.awaitingSearch = false
+	delete(b.awaitingSearch, chatID)
 	b.mu.Unlock()
-	_ = b.api.sendRichMessage(ctx, chatID,
-		"<h1>🏠 Home Node</h1><p>Ваш домашний медиацентр</p><hr/><ul><li>Поиск аниме и фильмов</li><li>Медиатека и музыка</li><li>Управление загрузками</li></ul>",
-		"🏠 <b>Home Node</b>\n\nПоиск аниме и фильмов, медиатека, музыка и управление загрузками.", b.mainKeyboard())
+	if b.accessRole(ctx, chatID, chatID) == telegramRoleViewer {
+		legacy := "🏠 <b>Home Node · фильмы</b>\n\n🔍 Поиск фильмов только в RuTracker\n⬇️ Загрузки фильмов и музыки\n🎵 Музыка\n💾 Место на SSD"
+		_ = b.api.sendRichMessage(ctx, chatID, "<h1>🏠 Home Node · фильмы</h1><p>🔍 Поиск только в RuTracker</p><p>⬇️ Загрузки фильмов и музыки</p><p>🎵 Музыка</p><p>💾 Место на SSD</p>", legacy, b.viewerKeyboard())
+		return
+	}
+	rich := "<h1>🏠 Home Node</h1><p>Домашний медиацентр</p><hr/><h2>🔎 Найти</h2><p>Аниме · фильмы · RuTracker</p><h2>🎞 Смотреть</h2><p>Медиатека на домашнем SSD</p><h2>⬇️ Загрузки</h2><p>Очередь Transmission, пауза и удаление</p><h2>🎵 Музыка</h2><p>Локальная коллекция</p><h2>💾 Место на SSD</h2><p>Занято и свободно</p><blockquote>Выберите раздел кнопкой ниже.</blockquote>"
+	legacy := "🏠 <b>Home Node</b> · домашний медиацентр\n\n🔎 Поиск: аниме, фильмы и RuTracker\n🎞 Медиатека на домашнем SSD\n⬇️ Очередь Transmission\n🎵 Локальная музыка\n💾 Занято и свободно на SSD\n\nВыберите раздел кнопкой ниже."
+	usedWidget, err := b.api.sendWidgetWithRichFallback(ctx, Chat{ID: chatID, Type: "private"}, SendWidgetOptions{
+		HTML: homeWidgetHTML, Caption: "🏠 Home Node · домашний медиацентр",
+		AllowQueries: boolPointer(true), ReplyMarkup: pointerKeyboard(b.mainKeyboard()),
+	}, rich, legacy, b.mainKeyboard())
+	if err != nil {
+		b.logger.Warn("send Telegram home widget", "error", err)
+		if !usedWidget {
+			_ = b.api.sendRichMessage(ctx, chatID, "<h1>🏠 Home Node</h1><p>Домашний медиацентр</p>", legacy, b.mainKeyboard())
+		}
+	}
 }
+
+func boolPointer(value bool) *bool { return &value }
+
+func pointerKeyboard(value InlineKeyboardMarkup) *InlineKeyboardMarkup { return &value }
 
 func (b *Bot) mainKeyboard() InlineKeyboardMarkup {
 	return InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{
-		{{Text: "🔍 Поиск", CallbackData: "menu:search"}},
-		{{Text: "⬇️ Загрузки", CallbackData: "menu:downloads"}, {Text: "🎞 Медиатека", CallbackData: "menu:library"}},
-		{{Text: "🎵 Музыка", CallbackData: "menu:music"}},
-		{{Text: "📱 Открыть Home Node", CallbackData: "menu:app"}},
+		{{Text: "🔍 Поиск", CallbackData: "menu:search"}, {Text: "🎞 Медиатека", CallbackData: "menu:library"}},
+		{{Text: "⬇️ Загрузки", CallbackData: "menu:downloads"}, {Text: "🎵 Музыка", CallbackData: "menu:music"}},
+		{{Text: "💾 Место на SSD", CallbackData: "menu:disk"}, {Text: "👥 Пользователи", CallbackData: "menu:users"}},
 	}}
 }
 
+func (b *Bot) showDiskUsage(ctx context.Context, chatID int64) {
+	status, err := b.local.diskStatus(ctx)
+	if err != nil {
+		b.sendError(ctx, chatID, err)
+		return
+	}
+	if status.DiskTotal <= 0 || status.DiskFree < 0 {
+		b.sendError(ctx, chatID, errors.New("не удалось получить размер SSD"))
+		return
+	}
+	used := status.DiskTotal - status.DiskFree
+	if used < 0 {
+		used = 0
+	}
+	percent := int(float64(used) * 100 / float64(status.DiskTotal))
+	if percent > 100 {
+		percent = 100
+	}
+
+	rich := fmt.Sprintf("<h1>💾 Место на SSD</h1><p><b>Занято:</b> %s из %s (%d%%)</p><p><b>Свободно:</b> %s</p>",
+		html.EscapeString(humanBytes(used)), html.EscapeString(humanBytes(status.DiskTotal)), percent,
+		html.EscapeString(humanBytes(status.DiskFree)))
+	legacy := fmt.Sprintf("💾 <b>Место на SSD</b>\n\nЗанято: <b>%s</b> из %s (%d%%)\nСвободно: <b>%s</b>",
+		html.EscapeString(humanBytes(used)), html.EscapeString(humanBytes(status.DiskTotal)), percent,
+		html.EscapeString(humanBytes(status.DiskFree)))
+	_ = b.api.sendRichMessage(ctx, chatID, rich, legacy,
+		InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{{{Text: "← Меню", CallbackData: "menu:home"}}}})
+}
+
 func (b *Bot) openApp(ctx context.Context, chatID int64) {
+	if b.accessRole(ctx, chatID, chatID) != telegramRoleOwner {
+		_ = b.api.sendMessage(ctx, chatID, "⛔ Сайт доступен только владельцу.", b.viewerKeyboard())
+		return
+	}
 	_ = b.api.sendMessage(ctx, chatID,
 		"📱 <b>Home Node</b>\n\nОткройте адрес внутри домашней сети:\n"+html.EscapeString(b.cfg.AppURL),
 		InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{{{Text: "← Меню", CallbackData: "menu:home"}}}})
@@ -904,95 +1212,248 @@ func (b *Bot) openApp(ctx context.Context, chatID int64) {
 func (b *Bot) search(ctx context.Context, chatID int64, query string) {
 	query = strings.TrimSpace(query)
 	if utf8.RuneCountInString(query) < 2 || utf8.RuneCountInString(query) > 100 {
-		_ = b.api.sendMessage(ctx, chatID, "Запрос должен содержать от 2 до 100 символов.", b.mainKeyboard())
+		_ = b.api.sendMessage(ctx, chatID, "Запрос должен содержать от 2 до 100 символов.", b.menuKeyboard(ctx, chatID))
 		return
 	}
 	_ = b.api.sendMessage(ctx, chatID, "Ищу «"+html.EscapeString(query)+"»…", InlineKeyboardMarkup{})
+	role := b.accessRole(ctx, chatID, chatID)
 	type animeResult struct {
-		items []struct {
-			id    int64
-			title string
-		}
-		err error
+		items []animeSearchItem
+		err   error
 	}
 	animeCh := make(chan animeResult, 1)
 	type trackerResult struct {
-		items []struct {
-			id, seeds int64
-			title     string
-		}
-		err error
+		items []trackerSearchItem
+		err   error
 	}
 	trackerCh := make(chan trackerResult, 1)
-	go func() {
-		items, err := b.local.searchAnime(ctx, query)
-		result := animeResult{err: err}
-		for _, item := range items {
-			result.items = append(result.items, struct {
-				id    int64
-				title string
-			}{item.ID, item.Name.Main})
-		}
-		animeCh <- result
-	}()
+	if role == telegramRoleOwner {
+		go func() {
+			items, err := b.local.searchAnime(ctx, query)
+			result := animeResult{err: err}
+			for _, item := range items {
+				result.items = append(result.items, animeSearchItem{
+					id: item.ID, year: int64(item.Year), episodes: int64(item.EpisodesTotal),
+					title: item.Name.Main, english: item.Name.English, alternative: derefString(item.Name.Alternative),
+					kind: item.Type.Description, ongoing: item.IsOngoing,
+				})
+			}
+			animeCh <- result
+		}()
+	} else {
+		animeCh <- animeResult{}
+	}
 	go func() {
 		items, err := b.local.searchTracker(ctx, query)
 		result := trackerResult{err: err}
 		for _, item := range items {
-			result.items = append(result.items, struct {
-				id, seeds int64
-				title     string
-			}{item.TopicID, int64(item.Seeders), item.Title})
+			result.items = append(result.items, trackerSearchItem{
+				id: item.TopicID, seeds: item.Seeders, leechers: item.Leechers,
+				title: item.Title, forum: item.Forum, size: item.Size,
+			})
 		}
 		trackerCh <- result
 	}()
 	anime, tracker := <-animeCh, <-trackerCh
-	rows := make([][]InlineKeyboardButton, 0, 11)
-	lines := []string{"<h1>🔍 Результаты поиска</h1><p>Запрос: <b>«" + html.EscapeString(query) + "»</b></p>"}
-	b.mu.Lock()
-	for i, item := range anime.items {
-		if i >= 5 {
-			break
-		}
-		key := "a:" + strconv.FormatInt(item.id, 10)
-		b.titleCache[key] = item.title
-		rows = append(rows, []InlineKeyboardButton{{Text: "AniLiberty · " + short(item.title, 40), CallbackData: key}})
-	}
-	for i, item := range tracker.items {
-		if i >= 5 {
-			break
-		}
-		key := "r:" + strconv.FormatInt(item.id, 10)
-		b.titleCache[key] = item.title
-		rows = append(rows, []InlineKeyboardButton{{Text: fmt.Sprintf("RuTracker · %s · %d↑", short(item.title, 31), item.seeds), CallbackData: key}})
-	}
-	b.mu.Unlock()
-	if len(anime.items) > 0 {
-		lines = append(lines, fmt.Sprintf("<p><b>AniLiberty</b> · %d найдено</p>", len(anime.items)))
-	}
-	if len(tracker.items) > 0 {
-		lines = append(lines, fmt.Sprintf("<p><b>RuTracker</b> · %d найдено</p>", len(tracker.items)))
-	}
+	snapshot := searchSnapshot{query: query, anime: anime.items, tracker: tracker.items}
 	if anime.err != nil {
-		lines = append(lines, "<p><b>AniLiberty:</b> "+html.EscapeString(anime.err.Error())+"</p>")
+		snapshot.animeError = anime.err.Error()
 	}
 	if tracker.err != nil {
-		lines = append(lines, "<p><b>RuTracker:</b> "+html.EscapeString(tracker.err.Error())+"</p>")
+		snapshot.trackerError = tracker.err.Error()
 	}
-	if len(rows) == 0 {
-		lines = append(lines, "<blockquote>Ничего не найдено. Попробуйте изменить запрос.</blockquote>")
+	id := b.cacheSearch(snapshot)
+	b.showSearchPage(ctx, chatID, id, snapshot, 0)
+}
+
+const searchPageSize = 5
+
+func (b *Bot) cacheSearch(snapshot searchSnapshot) uint32 {
+	const maxCachedSearches = 8
+	now := time.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.searchCache == nil {
+		b.searchCache = make(map[uint32]searchSnapshot)
+	}
+	for id, cached := range b.searchCache {
+		if now.After(cached.expiresAt) {
+			delete(b.searchCache, id)
+		}
+	}
+	for len(b.searchCache) >= maxCachedSearches {
+		var oldestID uint32
+		var oldest time.Time
+		for id, cached := range b.searchCache {
+			if oldest.IsZero() || cached.expiresAt.Before(oldest) {
+				oldestID, oldest = id, cached.expiresAt
+			}
+		}
+		delete(b.searchCache, oldestID)
+	}
+	b.searchSequence++
+	if b.searchSequence == 0 {
+		b.searchSequence++
+	}
+	snapshot.expiresAt = now.Add(20 * time.Minute)
+	b.searchCache[b.searchSequence] = snapshot
+	return b.searchSequence
+}
+
+func (b *Bot) searchSnapshot(id uint32) (searchSnapshot, bool) {
+	b.mu.RLock()
+	snapshot, ok := b.searchCache[id]
+	b.mu.RUnlock()
+	if !ok || time.Now().After(snapshot.expiresAt) {
+		return searchSnapshot{}, false
+	}
+	return snapshot, true
+}
+
+func (b *Bot) showSearchPage(ctx context.Context, chatID int64, searchID uint32, snapshot searchSnapshot, page int) {
+	if b.accessRole(ctx, chatID, chatID) == telegramRoleViewer {
+		snapshot.anime = nil
+		snapshot.animeError = ""
+	}
+	total := max(len(snapshot.anime), len(snapshot.tracker))
+	pageCount := max(1, (total+searchPageSize-1)/searchPageSize)
+	if page < 0 || page >= pageCount {
+		return
+	}
+	start := page * searchPageSize
+	endAnime := min(start+searchPageSize, len(snapshot.anime))
+	endTracker := min(start+searchPageSize, len(snapshot.tracker))
+	richLines := []string{"<h1>🔍 Результаты поиска</h1><p>Запрос: <b>«" + html.EscapeString(snapshot.query) + "»</b></p>"}
+	legacyLines := []string{"🔍 <b>Результаты поиска</b>", "Запрос: «" + html.EscapeString(snapshot.query) + "»"}
+	if pageCount > 1 {
+		pageLabel := fmt.Sprintf("Страница %d из %d · по %d результатов из каждого источника", page+1, pageCount, searchPageSize)
+		richLines = append(richLines, "<p>"+pageLabel+"</p>")
+		legacyLines = append(legacyLines, pageLabel)
+	}
+	rows := make([][]InlineKeyboardButton, 0, searchPageSize*2+2)
+	resultCount := 0
+
+	if start < len(snapshot.anime) {
+		heading := fmt.Sprintf("🎌 AniLiberty · %d–%d из %d", start+1, endAnime, len(snapshot.anime))
+		richLines = append(richLines, "<h2>"+heading+"</h2>")
+		legacyLines = append(legacyLines, "\n<b>"+heading+"</b>")
+		for i := start; i < endAnime; i++ {
+			item := snapshot.anime[i]
+			number := i + 1
+			key := "a:" + strconv.FormatInt(item.id, 10)
+			b.mu.Lock()
+			if b.titleCache == nil {
+				b.titleCache = make(map[string]string)
+			}
+			b.titleCache[key] = item.title
+			b.mu.Unlock()
+			rows = append(rows, []InlineKeyboardButton{{Text: fmt.Sprintf("🎌 Аниме №%d", number), CallbackData: key}})
+			meta := make([]string, 0, 6)
+			if item.english != "" && !strings.EqualFold(item.english, item.title) {
+				meta = append(meta, item.english)
+			}
+			if item.alternative != "" && !strings.EqualFold(item.alternative, item.title) && !strings.EqualFold(item.alternative, item.english) {
+				meta = append(meta, item.alternative)
+			}
+			if item.year > 0 {
+				meta = append(meta, strconv.FormatInt(item.year, 10))
+			}
+			if item.kind != "" {
+				meta = append(meta, item.kind)
+			}
+			if item.episodes > 0 {
+				meta = append(meta, fmt.Sprintf("%d серий", item.episodes))
+			}
+			if item.ongoing {
+				meta = append(meta, "выходит")
+			}
+			title := html.EscapeString(item.title)
+			metaText := html.EscapeString(strings.Join(meta, " · "))
+			richLines = append(richLines, fmt.Sprintf("<p><b>🎌 %d. %s</b>%s</p><hr/>", number, title, metadataSuffix(metaText)))
+			legacyMeta := ""
+			if metaText != "" {
+				legacyMeta = "\n" + metaText
+			}
+			legacyLines = append(legacyLines, fmt.Sprintf("\n──────────\n<b>🎌 %d. %s</b>%s", number, title, legacyMeta))
+			resultCount++
+		}
+	}
+
+	if start < len(snapshot.tracker) {
+		heading := fmt.Sprintf("📦 RuTracker · %d–%d из %d", start+1, endTracker, len(snapshot.tracker))
+		richLines = append(richLines, "<h2>"+heading+"</h2>")
+		legacyLines = append(legacyLines, "\n<b>"+heading+"</b>")
+		for i := start; i < endTracker; i++ {
+			item := snapshot.tracker[i]
+			number := i + 1
+			key := "r:" + strconv.FormatInt(item.id, 10)
+			b.mu.Lock()
+			if b.titleCache == nil {
+				b.titleCache = make(map[string]string)
+			}
+			b.titleCache[key] = item.title
+			b.mu.Unlock()
+			size := strings.TrimSpace(item.size)
+			if size == "" {
+				size = "не указан"
+			} else {
+				size = formatTrackerSize(size)
+			}
+			forum := strings.TrimSpace(item.forum)
+			if forum == "" {
+				forum = "RuTracker"
+			}
+			rows = append(rows, []InlineKeyboardButton{{Text: fmt.Sprintf("⬇️ №%d · %s", number, short(size, 16)), CallbackData: key}})
+			title := html.EscapeString(item.title)
+			escapedSize := html.EscapeString(size)
+			escapedForum := html.EscapeString(forum)
+			richLines = append(richLines, fmt.Sprintf("<p><b>📦 %d. %s</b></p><p><b>Размер раздачи:</b> %s<br/><b>🌱 Сиды:</b> %d<br/><b>👥 Личи:</b> %d<br/><b>🗂 Раздел:</b> %s</p><hr/>", number, title, escapedSize, item.seeds, item.leechers, escapedForum))
+			legacyLines = append(legacyLines, fmt.Sprintf("\n──────────\n<b>📦 %d. %s</b>\nРазмер раздачи: <b>%s</b>\n🌱 Сиды: <b>%d</b>\n👥 Личи: <b>%d</b>\n🗂 Раздел: %s", number, title, escapedSize, item.seeds, item.leechers, escapedForum))
+			resultCount++
+		}
+	}
+
+	if snapshot.animeError != "" {
+		richLines = append(richLines, "<p><b>AniLiberty:</b> "+html.EscapeString(snapshot.animeError)+"</p>")
+		legacyLines = append(legacyLines, "AniLiberty: "+html.EscapeString(snapshot.animeError))
+	}
+	if snapshot.trackerError != "" {
+		richLines = append(richLines, "<p><b>RuTracker:</b> "+html.EscapeString(snapshot.trackerError)+"</p>")
+		legacyLines = append(legacyLines, "RuTracker: "+html.EscapeString(snapshot.trackerError))
+	}
+	if resultCount == 0 && snapshot.animeError == "" && snapshot.trackerError == "" {
+		richLines = append(richLines, "<blockquote>Ничего не найдено. Попробуйте изменить запрос.</blockquote>")
+		legacyLines = append(legacyLines, "Ничего не найдено. Попробуйте изменить запрос.")
+	} else if resultCount > 0 {
+		hint := "Нажмите кнопку у результата. Для RuTracker кнопка добавит выбранную раздачу в очередь."
+		richLines = append(richLines, "<p>"+hint+"</p>")
+		legacyLines = append(legacyLines, "\n"+hint)
+	}
+
+	if pageCount > 1 {
+		navigation := make([]InlineKeyboardButton, 0, 2)
+		if page > 0 {
+			navigation = append(navigation, InlineKeyboardButton{Text: "⬅️ Назад", CallbackData: fmt.Sprintf("sp:%d:%d", searchID, page-1)})
+		}
+		if page+1 < pageCount {
+			navigation = append(navigation, InlineKeyboardButton{Text: fmt.Sprintf("Дальше ➡️ (%d/%d)", page+2, pageCount), CallbackData: fmt.Sprintf("sp:%d:%d", searchID, page+1)})
+		}
+		rows = append(rows, navigation)
 	}
 	rows = append(rows, []InlineKeyboardButton{{Text: "← Меню", CallbackData: "menu:home"}})
-	legacy := fmt.Sprintf("🔍 <b>Результаты поиска</b>\nЗапрос: «%s»", html.EscapeString(query))
-	if len(rows) == 1 {
-		legacy += "\nНичего не найдено."
-	} else {
-		legacy += fmt.Sprintf("\nНайдено: %d", len(rows)-1)
-	}
-	_ = b.api.sendRichMessage(ctx, chatID, strings.Join(lines, ""), legacy, InlineKeyboardMarkup{Rows: rows})
+	_ = b.api.sendRichMessage(ctx, chatID, strings.Join(richLines, ""), strings.Join(legacyLines, "\n"), InlineKeyboardMarkup{Rows: rows})
+}
+
+func formatTrackerSize(value string) string {
+	value = strings.Join(strings.Fields(value), " ")
+	value = strings.NewReplacer(" GB", " ГБ", " MB", " МБ", " KB", " КБ", " TB", " ТБ").Replace(value)
+	return strings.ReplaceAll(value, ".", ",")
 }
 
 func (b *Bot) showAnimeTorrents(ctx context.Context, chatID, releaseID int64) {
+	if b.accessRole(ctx, chatID, chatID) != telegramRoleOwner {
+		return
+	}
 	items, err := b.local.animeTorrents(ctx, releaseID)
 	if err != nil {
 		b.sendError(ctx, chatID, err)
@@ -1017,11 +1478,14 @@ func (b *Bot) showAnimeTorrents(ctx context.Context, chatID, releaseID int64) {
 }
 
 func (b *Bot) downloadAnime(ctx context.Context, chatID, releaseID, torrentID int64) {
+	if b.accessRole(ctx, chatID, chatID) != telegramRoleOwner {
+		return
+	}
 	title := b.cachedTitle("a:" + strconv.FormatInt(releaseID, 10))
 	if title == "" {
 		title = "Аниме " + strconv.FormatInt(releaseID, 10)
 	}
-	if err := b.local.downloadAnime(ctx, releaseID, torrentID, title, ""); err != nil {
+	if err := b.local.downloadAnime(ctx, releaseID, torrentID, title, "", 0); err != nil {
 		b.sendError(ctx, chatID, err)
 		return
 	}
@@ -1031,7 +1495,7 @@ func (b *Bot) downloadAnime(ctx context.Context, chatID, releaseID, torrentID in
 func (b *Bot) downloadTracker(ctx context.Context, chatID, topicID int64) {
 	title := b.cachedTitle("r:" + strconv.FormatInt(topicID, 10))
 	if title == "" {
-		_ = b.api.sendMessage(ctx, chatID, "Результат поиска устарел. Повторите поиск.", b.mainKeyboard())
+		_ = b.api.sendMessage(ctx, chatID, "Результат поиска устарел. Повторите поиск.", b.menuKeyboard(ctx, chatID))
 		return
 	}
 	if err := b.local.downloadTracker(ctx, topicID, title); err != nil {
@@ -1063,15 +1527,78 @@ func downloadStateLabel(item transmission.Torrent) string {
 		return "готово"
 	}
 	switch item.Status {
+	case 1:
+		return "проверка в очереди"
+	case 2:
+		return "проверка файлов"
+	case 3:
+		return "в очереди на скачивание"
 	case 4:
+		if item.IsStalled {
+			return "ожидает источники"
+		}
 		return "скачивается"
+	case 5:
+		return "в очереди на раздачу"
 	case 6:
 		return "раздаётся"
 	case 0:
-		return "пауза"
+		return "на паузе"
 	default:
-		return "в очереди"
+		return "неизвестное состояние"
 	}
+}
+
+func downloadPercent(item transmission.Torrent) int {
+	percent := int(item.PercentDone * 100)
+	if percent < 0 {
+		return 0
+	}
+	if percent > 100 {
+		return 100
+	}
+	return percent
+}
+
+func downloadProgressBar(percent, width int) string {
+	if width < 1 {
+		width = 10
+	}
+	filled := (percent*width + 50) / 100
+	if filled > width {
+		filled = width
+	}
+	return strings.Repeat("🟪", filled) + strings.Repeat("⬜", width-filled)
+}
+
+func downloadedBytes(item transmission.Torrent) int64 {
+	if item.TotalSize <= 0 {
+		return 0
+	}
+	if item.PercentDone >= 1 {
+		return item.TotalSize
+	}
+	value := item.TotalSize - item.LeftUntilDone
+	if value < 0 {
+		return 0
+	}
+	if value > item.TotalSize {
+		return item.TotalSize
+	}
+	return value
+}
+
+func downloadETA(seconds int64) string {
+	if seconds <= 0 {
+		return "не рассчитано"
+	}
+	if seconds < 3600 {
+		return fmt.Sprintf("около %d мин", (seconds+59)/60)
+	}
+	if seconds < 86400 {
+		return fmt.Sprintf("около %d ч %d мин", seconds/3600, (seconds%3600+59)/60)
+	}
+	return fmt.Sprintf("около %d дн. %d ч", seconds/86400, seconds%86400/3600)
 }
 
 func (b *Bot) showDownloadsPage(ctx context.Context, chatID int64, offset int) {
@@ -1080,8 +1607,11 @@ func (b *Bot) showDownloadsPage(ctx context.Context, chatID int64, offset int) {
 		b.sendError(ctx, chatID, err)
 		return
 	}
+	if b.accessRole(ctx, chatID, chatID) == telegramRoleViewer {
+		items = filterViewerDownloads(items, b.viewerDownloadAllowed)
+	}
 	if len(items) == 0 {
-		_ = b.api.sendMessage(ctx, chatID, "⬇️ Загрузок пока нет.", b.mainKeyboard())
+		_ = b.api.sendMessage(ctx, chatID, "⬇️ Доступных загрузок пока нет.", b.menuKeyboard(ctx, chatID))
 		return
 	}
 	items = newestDownloadsFirst(items)
@@ -1094,12 +1624,46 @@ func (b *Bot) showDownloadsPage(ctx context.Context, chatID int64, offset int) {
 	}
 	end := min(offset+downloadListPageSize, len(items))
 	rows := make([][]InlineKeyboardButton, 0, downloadListPageSize+2)
-	for _, item := range items[offset:end] {
-		label := fmt.Sprintf("#%d · %d%% · %s · %s", item.ID, int(item.PercentDone*100), humanBytes(item.TotalSize), short(item.Name, 30))
-		rows = append(rows, []InlineKeyboardButton{{
-			Text:         short(label, 60),
-			CallbackData: "d:" + strconv.FormatInt(item.ID, 10),
-		}})
+	richLines := []string{"<h1>⬇️ Загрузки</h1>"}
+	legacyLines := []string{"⬇️ <b>Загрузки</b>"}
+	active, complete := 0, 0
+	for _, item := range items {
+		if item.PercentDone >= 1 {
+			complete++
+		} else if item.Status == 4 {
+			active++
+		}
+	}
+	pageLabel := fmt.Sprintf("Задач: %d · скачиваются: %d · завершено: %d · страница %d из %d", len(items), active, complete, offset/downloadListPageSize+1, pageCount)
+	richLines = append(richLines, "<p>"+pageLabel+"</p>")
+	legacyLines = append(legacyLines, pageLabel)
+	for index, item := range items[offset:end] {
+		number := offset + index + 1
+		percent := downloadPercent(item)
+		title := html.EscapeString(item.Name)
+		bar := downloadProgressBar(percent, 10)
+		downloaded := humanBytes(downloadedBytes(item))
+		total := humanBytes(item.TotalSize)
+		remaining := humanBytes(item.LeftUntilDone)
+		state := html.EscapeString(downloadStateLabel(item))
+		richLines = append(richLines, fmt.Sprintf("<h2>%d. %s</h2><p><b>%s · %d%%</b><br/>%s</p><p><b>Скачано:</b> %s из %s<br/><b>Осталось:</b> %s</p>", number, title, state, percent, bar, html.EscapeString(downloaded), html.EscapeString(total), html.EscapeString(remaining)))
+		if item.Status == 4 {
+			richLines = append(richLines, fmt.Sprintf("<p><b>Скорость:</b> %s/с · <b>Осталось по времени:</b> %s<br/><b>Пиры:</b> %d · <b>ID:</b> #%d</p>", html.EscapeString(humanBytes(item.RateDownload)), html.EscapeString(downloadETA(item.ETA)), item.PeersConnected, item.ID))
+		} else {
+			richLines = append(richLines, fmt.Sprintf("<p><b>Скорость:</b> %s/с · <b>Пиры:</b> %d · <b>ID:</b> #%d</p>", html.EscapeString(humanBytes(item.RateDownload)), item.PeersConnected, item.ID))
+		}
+		if item.ErrorString != "" {
+			richLines = append(richLines, "<p><b>Ошибка:</b> "+html.EscapeString(item.ErrorString)+"</p>")
+		}
+		richLines = append(richLines, "<hr/>")
+		legacyLines = append(legacyLines, fmt.Sprintf("\n━━━━━━━━━━━━\n<b>%d. %s</b>\nСостояние: <b>%s</b> · %d%%\n%s\nСкачано: <b>%s</b> из %s\nОсталось: %s\nСкорость: %s/с · пиры: %d\nID задачи: #%d", number, title, state, percent, bar, html.EscapeString(downloaded), html.EscapeString(total), html.EscapeString(remaining), html.EscapeString(humanBytes(item.RateDownload)), item.PeersConnected, item.ID))
+		if item.Status == 4 {
+			legacyLines = append(legacyLines, "Осталось по времени: "+html.EscapeString(downloadETA(item.ETA)))
+		}
+		if item.ErrorString != "" {
+			legacyLines = append(legacyLines, "Ошибка: "+html.EscapeString(item.ErrorString))
+		}
+		rows = append(rows, []InlineKeyboardButton{{Text: fmt.Sprintf("⚙️ Управлять №%d · #%d", number, item.ID), CallbackData: "d:" + strconv.FormatInt(item.ID, 10)}})
 	}
 	nav := make([]InlineKeyboardButton, 0, 2)
 	if offset > 0 {
@@ -1111,10 +1675,10 @@ func (b *Bot) showDownloadsPage(ctx context.Context, chatID int64, offset int) {
 	if len(nav) > 0 {
 		rows = append(rows, nav)
 	}
-	rows = append(rows, []InlineKeyboardButton{{Text: "↻ Обновить", CallbackData: fmt.Sprintf("dl:%d", offset)}, {Text: "← Меню", CallbackData: "menu:home"}})
+	rows = append(rows, []InlineKeyboardButton{{Text: "↻ Обновить список", CallbackData: fmt.Sprintf("dl:%d", offset)}, {Text: "💾 Место на SSD", CallbackData: "menu:disk"}})
+	rows = append(rows, []InlineKeyboardButton{{Text: "← Меню", CallbackData: "menu:home"}})
 	_ = b.api.sendRichMessage(ctx, chatID,
-		fmt.Sprintf("<h1>⬇️ Загрузки</h1><p>Задач: <b>%d</b> · страница %d из %d</p><p>Обновлено сейчас. Новые задачи сверху; # и размер различают одинаковые названия.</p>", len(items), offset/downloadListPageSize+1, pageCount),
-		fmt.Sprintf("⬇️ <b>Загрузки</b>\nЗадач: %d · страница %d из %d\nОбновлено сейчас. Новые задачи сверху; # и размер различают одинаковые названия.", len(items), offset/downloadListPageSize+1, pageCount), InlineKeyboardMarkup{Rows: rows})
+		strings.Join(richLines, ""), strings.Join(legacyLines, "\n"), InlineKeyboardMarkup{Rows: rows})
 }
 
 func (b *Bot) showDownload(ctx context.Context, chatID, id int64) {
@@ -1134,18 +1698,32 @@ func (b *Bot) showDownload(ctx context.Context, chatID, id int64) {
 		_ = b.api.sendMessage(ctx, chatID, "Загрузка уже удалена.", downloadsKeyboard())
 		return
 	}
+	if b.accessRole(ctx, chatID, chatID) == telegramRoleViewer && !b.viewerDownloadAllowed(*item) {
+		_ = b.api.sendMessage(ctx, chatID, "⛔ Эта загрузка недоступна для вашего аккаунта.", b.viewerKeyboard())
+		return
+	}
 	action, label := "p", "⏸ Пауза"
 	if item.Status == 0 {
 		action, label = "s", "▶️ Продолжить"
 	}
-	text := fmt.Sprintf("⬇️ <b>%s</b>\n\nСостояние: %s\nГотово: %d%%\nСкорость: %s/с\nПиры: %d\nРазмер: %s\nID задачи: #%d",
-		html.EscapeString(item.Name), downloadStateLabel(*item), int(item.PercentDone*100), humanBytes(item.RateDownload), item.PeersConnected, humanBytes(item.TotalSize), item.ID)
+	percent := downloadPercent(*item)
+	text := fmt.Sprintf("⬇️ <b>%s</b>\n\nСостояние: <b>%s</b>\nПрогресс: <b>%d%%</b>\n%s\nСкачано: <b>%s</b> из %s\nОсталось: %s\nСкорость: %s/с\nПиры: %d\nID задачи: #%d",
+		html.EscapeString(item.Name), html.EscapeString(downloadStateLabel(*item)), percent, downloadProgressBar(percent, 10),
+		html.EscapeString(humanBytes(downloadedBytes(*item))), html.EscapeString(humanBytes(item.TotalSize)),
+		html.EscapeString(humanBytes(item.LeftUntilDone)), html.EscapeString(humanBytes(item.RateDownload)), item.PeersConnected, item.ID)
+	if item.Status == 4 {
+		text += "\nОсталось по времени: " + html.EscapeString(downloadETA(item.ETA))
+	}
+	if item.RateUpload > 0 {
+		text += "\nОтдача: " + html.EscapeString(humanBytes(item.RateUpload)) + "/с"
+	}
 	if item.ErrorString != "" {
-		text += "\nОшибка: " + html.EscapeString(item.ErrorString)
+		text += "\n\n⚠️ Ошибка: " + html.EscapeString(item.ErrorString)
 	}
 	keyboard := InlineKeyboardMarkup{Rows: [][]InlineKeyboardButton{
+		{{Text: "↻ Обновить статус", CallbackData: fmt.Sprintf("d:%d", id)}},
 		{{Text: label, CallbackData: fmt.Sprintf("c:%s:%d", action, id)}},
-		{{Text: "🗑 Убрать задачу", CallbackData: fmt.Sprintf("c:r:%d", id)}},
+		{{Text: "🗑 Удалить из очереди, файлы оставить", CallbackData: fmt.Sprintf("c:r:%d", id)}},
 		{{Text: "❌ Удалить вместе с файлами", CallbackData: fmt.Sprintf("c:x:%d", id)}},
 		{{Text: "← Загрузки", CallbackData: "menu:downloads"}},
 	}}
@@ -1153,6 +1731,10 @@ func (b *Bot) showDownload(ctx context.Context, chatID, id int64) {
 }
 
 func (b *Bot) controlDownload(ctx context.Context, chatID int64, action string, id int64) {
+	if b.accessRole(ctx, chatID, chatID) == telegramRoleViewer && !b.viewerCanControlDownload(ctx, id) {
+		_ = b.api.sendMessage(ctx, chatID, "⛔ Эта загрузка недоступна для вашего аккаунта.", b.viewerKeyboard())
+		return
+	}
 	if action == "x" {
 		_ = b.api.sendMessage(ctx, chatID,
 			"⚠️ <b>Удалить задачу и все скачанные файлы?</b>\nЭто действие нельзя отменить.",
@@ -1179,6 +1761,10 @@ func (b *Bot) controlDownload(ctx context.Context, chatID int64, action string, 
 }
 
 func (b *Bot) showLibrary(ctx context.Context, chatID int64) {
+	if b.accessRole(ctx, chatID, chatID) != telegramRoleOwner {
+		_ = b.api.sendMessage(ctx, chatID, "⛔ Медиатека доступна только владельцу.", b.viewerKeyboard())
+		return
+	}
 	items, err := b.local.library(ctx)
 	if err != nil {
 		b.sendError(ctx, chatID, err)
@@ -1207,7 +1793,6 @@ func (b *Bot) showLibrary(ctx context.Context, chatID int64) {
 		legacyRows = append(legacyRows, fmt.Sprintf("• <b>%s</b> — %d тайтлов", category.label, count))
 	}
 	rows = append(rows,
-		[]InlineKeyboardButton{{Text: "📱 Открыть медиатеку на сайте", CallbackData: "menu:app"}},
 		[]InlineKeyboardButton{{Text: "← Меню", CallbackData: "menu:home"}},
 	)
 	rich := "<h1>🎞 Медиатека</h1><p>Выберите раздел</p><ul>" + strings.Join(richRows, "") + "</ul>"
@@ -1218,6 +1803,10 @@ func (b *Bot) showLibrary(ctx context.Context, chatID int64) {
 const libraryPageSize = 8
 
 func (b *Bot) showLibraryCategory(ctx context.Context, chatID int64, category string, offset int) {
+	if b.accessRole(ctx, chatID, chatID) != telegramRoleOwner {
+		_ = b.api.sendMessage(ctx, chatID, "⛔ Медиатека доступна только владельцу.", b.viewerKeyboard())
+		return
+	}
 	labels := map[string]string{"movies": "Фильмы", "anime": "Аниме", "music": "Музыка"}
 	label, ok := labels[category]
 	if !ok {
@@ -1277,8 +1866,7 @@ func (b *Bot) sendLibraryMessage(ctx context.Context, chatID int64, richHTML, le
 }
 
 func (b *Bot) authorized(ctx context.Context, userID, chatID int64) bool {
-	owner, ok, err := b.store.TelegramOwner(ctx)
-	return err == nil && ok && owner.UserID == userID && owner.ChatID == chatID
+	return b.accessRole(ctx, userID, chatID) != ""
 }
 
 func (b *Bot) cachedTitle(key string) string {
@@ -1289,7 +1877,7 @@ func (b *Bot) cachedTitle(key string) string {
 
 func (b *Bot) sendError(ctx context.Context, chatID int64, err error) {
 	b.logger.Warn("Telegram command failed", "error", err)
-	_ = b.api.sendMessage(ctx, chatID, "Не удалось выполнить действие: "+html.EscapeString(err.Error()), b.mainKeyboard())
+	_ = b.api.sendMessage(ctx, chatID, "Не удалось выполнить действие: "+html.EscapeString(err.Error()), b.menuKeyboard(ctx, chatID))
 }
 
 func splitCommand(text string) (string, string) {
@@ -1318,6 +1906,20 @@ func callbackIntAllowZero(parts []string, index int) (int64, bool) {
 	}
 	value, err := strconv.ParseInt(parts[index], 10, 64)
 	return value, err == nil && value >= 0
+}
+
+func derefString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func metadataSuffix(value string) string {
+	if strings.TrimSpace(value) == "" {
+		return ""
+	}
+	return "<br>" + value
 }
 
 func short(value string, limit int) string {

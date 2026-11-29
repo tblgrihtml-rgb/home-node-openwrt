@@ -2,6 +2,7 @@ package telegram
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ type apiClient struct {
 	macFilesPrefix    string
 	routerFilesPrefix string
 	richMessageMode   atomic.Int32
+	widgetMode        atomic.Int32
 	sentMessagesMu    sync.Mutex
 	sentMessages      map[int64][]trackedMessage
 }
@@ -37,6 +39,7 @@ type trackedMessage struct {
 }
 
 var errRichMessagesUnsupported = errors.New("Telegram Bot API does not support Rich Messages")
+var errWidgetsUnsupported = errors.New("Telegram Bot API does not support HTML widgets")
 
 type apiResponse struct {
 	OK          bool            `json:"ok"`
@@ -45,9 +48,10 @@ type apiResponse struct {
 }
 
 type Update struct {
-	ID       int64          `json:"update_id"`
-	Message  *Message       `json:"message"`
-	Callback *CallbackQuery `json:"callback_query"`
+	ID          int64          `json:"update_id"`
+	Message     *Message       `json:"message"`
+	Callback    *CallbackQuery `json:"callback_query"`
+	WidgetQuery *WidgetQuery   `json:"widget_query"`
 }
 
 type Message struct {
@@ -57,6 +61,74 @@ type Message struct {
 	Text     string        `json:"text"`
 	Audio    *AudioFile    `json:"audio"`
 	Document *DocumentFile `json:"document"`
+	Widget   *Widget       `json:"widget"`
+}
+
+// Widget is the HTML widget attached to a Telegram message.
+type Widget struct {
+	ID         string `json:"id,omitempty"`
+	Width      int    `json:"width,omitempty"`
+	Height     int    `json:"height,omitempty"`
+	HTML       string `json:"html"`
+	PublicData string `json:"public_data,omitempty"`
+	ChatData   string `json:"chat_data,omitempty"`
+}
+
+// WidgetQuery carries the sender and source message metadata for a widget
+// interaction. Inline-related fields are represented because Bot API updates
+// may contain them, although production widget sends are private-chat only.
+type WidgetQuery struct {
+	ID              string          `json:"id"`
+	From            User            `json:"from"`
+	Chat            *Chat           `json:"chat,omitempty"`
+	MessageID       int64           `json:"message_id,omitempty"`
+	InlineMessageID string          `json:"inline_message_id,omitempty"`
+	ChatInstance    string          `json:"chat_instance"`
+	ChatType        string          `json:"chat_type,omitempty"`
+	Type            WidgetQueryType `json:"type"`
+	Data            string          `json:"data"`
+	WidgetID        string          `json:"widget_id,omitempty"`
+}
+
+// WidgetQueryType describes the optional payload attached to a widget query.
+// Fields are a union: only the fields appropriate to Type are populated.
+type WidgetQueryType struct {
+	Type       string             `json:"type"`
+	WalletCard json.RawMessage    `json:"wallet_card,omitempty"`
+	Wallet     *WidgetQueryWallet `json:"wallet,omitempty"`
+	SignData   string             `json:"sign_data,omitempty"`
+	MsgHash    string             `json:"msg_hash,omitempty"`
+}
+
+type WidgetQueryWallet struct {
+	Address   string `json:"address"`
+	Amount    string `json:"amount"`
+	PublicKey string `json:"public_key,omitempty"`
+	StateInit string `json:"state_init,omitempty"`
+}
+
+// SendWidgetOptions contains the fields accepted by sendWidget other than
+// chat_id. Keep this transport primitive intentionally small and typed.
+type SendWidgetOptions struct {
+	HTML                string                `json:"html"`
+	Width               *int                  `json:"width,omitempty"`
+	Height              *int                  `json:"height,omitempty"`
+	PublicData          string                `json:"public_data,omitempty"`
+	ChatData            string                `json:"chat_data,omitempty"`
+	Caption             string                `json:"caption,omitempty"`
+	AllowQueries        *bool                 `json:"allow_queries,omitempty"`
+	IsShared            *bool                 `json:"is_shared,omitempty"`
+	DisableNotification bool                  `json:"disable_notification,omitempty"`
+	ProtectContent      bool                  `json:"protect_content,omitempty"`
+	ReplyMarkup         *InlineKeyboardMarkup `json:"reply_markup,omitempty"`
+}
+
+type WidgetDataEdit struct {
+	ChatID          *int64  `json:"chat_id,omitempty"`
+	MessageID       *int64  `json:"message_id,omitempty"`
+	InlineMessageID string  `json:"inline_message_id,omitempty"`
+	PublicData      *string `json:"public_data,omitempty"`
+	ChatData        *string `json:"chat_data,omitempty"`
 }
 
 type AudioFile struct {
@@ -152,6 +224,9 @@ func (c *apiClient) call(ctx context.Context, method string, payload any, target
 	if method == "sendRichMessage" && resp.StatusCode == http.StatusNotFound {
 		return errRichMessagesUnsupported
 	}
+	if method == "sendWidget" && resp.StatusCode == http.StatusNotFound {
+		return errWidgetsUnsupported
+	}
 	var result apiResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&result); err != nil {
 		return errors.New("Telegram вернул некорректный ответ")
@@ -161,6 +236,15 @@ func (c *apiClient) call(ctx context.Context, method string, payload any, target
 			description := strings.ToLower(result.Description)
 			if strings.Contains(description, "method") && (strings.Contains(description, "not found") || strings.Contains(description, "unsupported") || strings.Contains(description, "unknown")) {
 				return errRichMessagesUnsupported
+			}
+		}
+		if method == "sendWidget" && resp.StatusCode == http.StatusBadRequest {
+			description := strings.ToLower(result.Description)
+			if strings.Contains(description, "input_media_widget_not_allowed") {
+				return errWidgetsUnsupported
+			}
+			if strings.Contains(description, "method") && (strings.Contains(description, "not found") || strings.Contains(description, "unsupported") || strings.Contains(description, "unknown")) {
+				return errWidgetsUnsupported
 			}
 		}
 		if result.Description == "" {
@@ -194,6 +278,148 @@ func (c *apiClient) sendPersistentMessage(ctx context.Context, chatID int64, tex
 		return 0, err
 	}
 	return message.ID, nil
+}
+
+// sendWidget sends an HTML widget in a private chat. Telegram currently limits
+// production widget sends to private chats; enforce that boundary locally so
+// callers cannot accidentally publish the widget into a group.
+func (c *apiClient) sendWidget(ctx context.Context, chat Chat, options SendWidgetOptions) (Message, error) {
+	if chat.Type != "private" || chat.ID == 0 {
+		return Message{}, errors.New("Telegram widgets can only be sent to a private chat")
+	}
+	if err := validateWidgetHTML(options.HTML); err != nil {
+		return Message{}, err
+	}
+	if err := validateWidgetStateData(options.PublicData); err != nil {
+		return Message{}, fmt.Errorf("public_data: %w", err)
+	}
+	if err := validateWidgetStateData(options.ChatData); err != nil {
+		return Message{}, fmt.Errorf("chat_data: %w", err)
+	}
+	allowQueries := true
+	if options.AllowQueries != nil {
+		allowQueries = *options.AllowQueries
+	}
+	payload := map[string]any{
+		"chat_id": chat.ID, "html": options.HTML, "allow_queries": allowQueries,
+	}
+	if options.Width != nil {
+		payload["width"] = *options.Width
+	}
+	if options.Height != nil {
+		payload["height"] = *options.Height
+	}
+	if options.PublicData != "" {
+		payload["public_data"] = options.PublicData
+	}
+	if options.ChatData != "" {
+		payload["chat_data"] = options.ChatData
+	}
+	if options.Caption != "" {
+		payload["caption"] = options.Caption
+	}
+	if options.IsShared != nil {
+		payload["is_shared"] = *options.IsShared
+	}
+	if options.DisableNotification {
+		payload["disable_notification"] = true
+	}
+	if options.ProtectContent {
+		payload["protect_content"] = true
+	}
+	if options.ReplyMarkup != nil && len(options.ReplyMarkup.Rows) > 0 {
+		payload["reply_markup"] = options.ReplyMarkup
+	}
+	var message Message
+	if err := c.sendAndReplace(ctx, "sendWidget", payload, &message); err != nil {
+		return Message{}, err
+	}
+	return message, nil
+}
+
+// sendWidgetWithRichFallback preserves the existing menu when the Bot API
+// endpoint or Telegram account cannot send widgets. Cache that capability so
+// each /start does not repeat a request Telegram has already rejected.
+func (c *apiClient) sendWidgetWithRichFallback(ctx context.Context, chat Chat, options SendWidgetOptions, richHTML, legacyHTML string, keyboard InlineKeyboardMarkup) (bool, error) {
+	if c.widgetMode.Load() >= 0 {
+		_, err := c.sendWidget(ctx, chat, options)
+		if err == nil {
+			c.widgetMode.Store(1)
+			return true, nil
+		}
+		if !errors.Is(err, errWidgetsUnsupported) {
+			return false, err
+		}
+		c.widgetMode.Store(-1)
+	}
+	if err := c.sendRichMessage(ctx, chat.ID, richHTML, legacyHTML, keyboard); err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+func validateWidgetHTML(html string) error {
+	if len(html) == 0 || len(html) > 32<<10 {
+		return errors.New("widget HTML must be between 1 and 32768 bytes")
+	}
+	var compressed bytes.Buffer
+	writer, err := zlib.NewWriterLevel(&compressed, zlib.BestCompression)
+	if err != nil {
+		return errors.New("cannot validate compressed widget HTML")
+	}
+	if _, err := writer.Write([]byte(html)); err != nil {
+		return errors.New("cannot validate compressed widget HTML")
+	}
+	if err := writer.Close(); err != nil {
+		return errors.New("cannot validate compressed widget HTML")
+	}
+	if compressed.Len() > 4096 {
+		return errors.New("widget HTML exceeds Telegram's 4096-byte compressed limit")
+	}
+	return nil
+}
+
+func validateWidgetStateData(data string) error {
+	if len(data) > 1024 {
+		return errors.New("widget data must not exceed 1024 bytes")
+	}
+	return nil
+}
+
+func (c *apiClient) answerWidgetQuery(ctx context.Context, queryID, data string) error {
+	if queryID == "" {
+		return errors.New("widget query ID is required")
+	}
+	if len(data) > 1024 {
+		return errors.New("widget query response must not exceed 1024 bytes")
+	}
+	payload := map[string]any{"widget_query_id": queryID}
+	if data != "" {
+		payload["data"] = data
+	}
+	return c.call(ctx, "answerWidgetQuery", payload, nil)
+}
+
+func (c *apiClient) editMessageWidgetData(ctx context.Context, edit WidgetDataEdit) error {
+	inlineTarget := edit.InlineMessageID != ""
+	chatTarget := edit.ChatID != nil && *edit.ChatID != 0 && edit.MessageID != nil && *edit.MessageID != 0
+	if inlineTarget == chatTarget {
+		return errors.New("widget edit requires either inline_message_id or chat_id and message_id")
+	}
+	if edit.PublicData == nil && edit.ChatData == nil {
+		return errors.New("widget edit must include public_data or chat_data")
+	}
+	if edit.PublicData != nil {
+		if err := validateWidgetStateData(*edit.PublicData); err != nil {
+			return fmt.Errorf("public_data: %w", err)
+		}
+	}
+	if edit.ChatData != nil {
+		if err := validateWidgetStateData(*edit.ChatData); err != nil {
+			return fmt.Errorf("chat_data: %w", err)
+		}
+	}
+	return c.call(ctx, "editMessageWidgetData", edit, nil)
 }
 
 // sendRichMessage sends native Rich Messages where available and keeps a
@@ -300,6 +526,36 @@ func (c *apiClient) answerCallback(ctx context.Context, id, text string) {
 		payload["text"] = text
 	}
 	_ = c.call(ctx, "answerCallbackQuery", payload, nil)
+}
+
+func (c *apiClient) setCommandsForChat(ctx context.Context, chatID int64, restricted bool) error {
+	commands := []map[string]string{
+		{"command": "start", "description": "Главное меню"},
+		{"command": "search", "description": "Найти фильм в RuTracker"},
+		{"command": "downloads", "description": "Управление загрузками"},
+		{"command": "music", "description": "Музыка"},
+		{"command": "disk", "description": "Место на SSD"},
+		{"command": "join", "description": "Ввести код приглашения"},
+		{"command": "help", "description": "Справка"},
+	}
+	if !restricted {
+		commands = []map[string]string{
+			{"command": "start", "description": "Главное меню"},
+			{"command": "search", "description": "Найти аниме или фильм"},
+			{"command": "downloads", "description": "Управление загрузками"},
+			{"command": "library", "description": "Медиатека"},
+			{"command": "music", "description": "Музыка"},
+			{"command": "disk", "description": "Место на SSD"},
+			{"command": "invite", "description": "Пригласить пользователя с ограниченным доступом"},
+			{"command": "users", "description": "Список приглашённых пользователей"},
+			{"command": "revoke", "description": "Отозвать ограниченный доступ"},
+			{"command": "help", "description": "Справка"},
+		}
+	}
+	return c.call(ctx, "setMyCommands", map[string]any{
+		"commands": commands,
+		"scope":    map[string]any{"type": "chat", "chat_id": chatID},
+	}, nil)
 }
 
 const maxMusicDownload = 20 << 20

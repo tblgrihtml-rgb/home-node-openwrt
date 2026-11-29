@@ -79,6 +79,13 @@ h3 { margin-bottom: 6px; font-size: 17px; line-height: 1.28; letter-spacing: -.0
 }
 .global-search button:hover, .primary-button:hover { background: var(--green-dark); }
 .search-toolbar { display: flex; max-width: 860px; align-items: center; justify-content: space-between; gap: 14px; margin-top: 16px; }
+.manual-download-form { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(170px, 1fr) auto auto auto; align-items: center; gap: 10px; max-width: 1100px; margin-top: 14px; padding: 12px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); }
+.manual-download-form > div { display: grid; gap: 3px; }
+.manual-download-form > div span { color: var(--muted); font-size: 12px; }
+.manual-download-form input[type="url"], .manual-download-form select, .manual-torrent-file { min-width: 0; min-height: 40px; padding: 9px 11px; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); background: var(--surface); font: inherit; }
+.manual-torrent-file { display: flex; align-items: center; gap: 8px; white-space: nowrap; cursor: pointer; }
+.manual-torrent-file input { width: min(140px, 34vw); font-size: 12px; }
+.manual-download-form button { white-space: nowrap; }
 .source-switch, .chips { display: flex; gap: 7px; overflow-x: auto; scrollbar-width: none; }
 .source-switch::-webkit-scrollbar, .chips::-webkit-scrollbar { display: none; }
 .source-button, .chip, .filter-toggle, .text-button, .secondary-button, .danger-button {
@@ -214,6 +221,10 @@ h3 { margin-bottom: 6px; font-size: 17px; line-height: 1.28; letter-spacing: -.0
 .routing-note { display: flex; max-width: 820px; align-items: flex-start; gap: 11px; margin: -8px 0 18px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px; color: var(--muted); background: var(--surface-soft); font-size: 13px; line-height: 1.5; }
 .routing-note .status-dot { margin-top: 5px; }
 .device-list { display: grid; max-width: 820px; gap: 10px; }
+.device-page-actions { margin: -10px 0 18px; }
+.device-page-actions img { display: inline-block; width: 18px; height: 18px; margin-right: 7px; vertical-align: middle; }
+.device-page-actions { margin: -10px 0 18px; }
+.device-page-actions img { display: inline-block; width: 18px; height: 18px; margin-right: 7px; vertical-align: middle; }
 .device-card { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 14px; padding: 15px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); }
 .device-card.vpn-active { border-color: #a997df; box-shadow: 0 0 0 3px rgba(115, 87, 214, .09); }
 .device-avatar { display: grid; width: 43px; height: 43px; place-items: center; border-radius: 13px; color: var(--green-dark); background: var(--green-soft); font-weight: 900; }
@@ -230,6 +241,16 @@ h3 { margin-bottom: 6px; font-size: 17px; line-height: 1.28; letter-spacing: -.0
 .pairing-code { margin-top: 22px; padding: 18px; border-radius: 15px; background: var(--surface-soft); }
 .pairing-code code { display: block; margin: 10px 0; color: var(--green-dark); font-size: clamp(26px, 8vw, 42px); font-weight: 900; letter-spacing: .12em; }
 .pairing-code p { margin-bottom: 0; color: var(--muted); line-height: 1.55; }
+.telegram-users-card { margin-top: 16px; }
+.telegram-users-card h2 { margin: 0 0 8px; }
+.telegram-users-note { margin: 16px 0 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
+.telegram-users-note code { color: var(--green-dark); font-weight: 750; }
+.telegram-users-list { display: grid; gap: 9px; margin-top: 18px; }
+.telegram-user-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface-soft); }
+.telegram-user-detail { display: grid; min-width: 0; gap: 3px; }
+.telegram-user-detail strong { overflow-wrap: anywhere; }
+.telegram-user-row .danger-button { flex: 0 0 auto; }
+.telegram-users-card[hidden] { display: none; }
 
 .empty-state { display: grid; min-height: 210px; place-items: center; align-content: center; gap: 9px; padding: 28px; border: 1px dashed #cbd4cd; border-radius: 17px; color: var(--muted); text-align: center; }
 .empty-state.compact { min-height: 258px; border: 0; }
@@ -387,6 +408,10 @@ html[data-theme="dark"] .action { color: #1b1035; }
   .mobile-nav-item.active img { opacity: 1; }
   .search-hero { padding-top: 22px; }
   .search-toolbar { align-items: flex-start; flex-direction: column; }
+  .manual-download-form { grid-template-columns: 1fr 1fr; }
+  .manual-download-form > div, .manual-download-form input[type="url"] { grid-column: 1 / -1; }
+  .manual-torrent-file { min-width: 0; overflow: hidden; }
+  .manual-torrent-file input { width: 100%; }
   .filter-panel { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .search-results { grid-template-columns: 1fr; }
   .recent-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -409,6 +434,7 @@ html[data-theme="dark"] .action { color: #1b1035; }
   .global-search button { grid-column: 1 / -1; width: 100%; }
   .source-switch { width: 100%; }
   .anime-watcher-setting { grid-template-columns: 1fr; align-items: start; }
+  .telegram-user-row { align-items: flex-start; flex-direction: column; }
   .setting-toggle { white-space: normal; }
   .source-button { flex: 0 0 auto; }
   .filter-panel { grid-template-columns: 1fr 1fr; padding: 13px; }

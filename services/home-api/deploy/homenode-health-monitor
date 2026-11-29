@@ -8,24 +8,22 @@ number_or_zero() {
 }
 
 collect() {
-	now="$(date +%s)"
-	handshake="$(awg show awg0 latest-handshakes 2>/dev/null | awk 'NR == 1 { print $2 }')"
-	handshake="$(number_or_zero "$handshake")"
-	age=0
-	[ "$handshake" -gt 0 ] 2>/dev/null && age=$((now - handshake))
-
+	age=-1
 	vpn_source="$(ip -4 addr show dev awg0 2>/dev/null | awk '/inet / { split($2, address, "/"); print address[1]; exit }')"
 	ping_output=""
 	[ -z "$vpn_source" ] || ping_output="$(ping -I "$vpn_source" -c 3 -W 2 1.1.1.1 2>&1)"
 	loss="$(printf '%s\n' "$ping_output" | awk -F',' '/packet loss/ { gsub(/[^0-9.]/, "", $3); print $3 }')"
 	latency="$(printf '%s\n' "$ping_output" | awk -F'=' '/min\/avg\/max/ { split($2, values, "/"); gsub(/ /, "", values[2]); print values[2] }')"
-	loss="$(number_or_zero "$loss")"
-	latency="$(number_or_zero "$latency")"
-	vpn_status="ok"
-	if [ "$handshake" -eq 0 ] 2>/dev/null || [ "$age" -gt 300 ] 2>/dev/null || awk "BEGIN { exit !($loss >= 50) }"; then
-		vpn_status="down"
-	elif [ "$age" -gt 180 ] 2>/dev/null || awk "BEGIN { exit !($loss > 0 || $latency > 250) }"; then
-		vpn_status="degraded"
+	case "$loss" in ''|*[!0-9.]*) loss="-1" ;; esac
+	case "$latency" in ''|*[!0-9.]*) latency="-1" ;; esac
+	vpn_status="unknown"
+	if [ "$loss" -ge 0 ] 2>/dev/null; then
+		vpn_status="ok"
+		if [ "$loss" -ge 50 ] 2>/dev/null; then
+			vpn_status="down"
+		elif [ "$loss" -gt 0 ] 2>/dev/null || awk "BEGIN { exit !($latency > 250) }"; then
+			vpn_status="degraded"
+		fi
 	fi
 
 	rx="$(number_or_zero "$(cat /sys/class/net/awg0/statistics/rx_bytes 2>/dev/null)")"

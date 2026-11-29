@@ -262,7 +262,7 @@ func (b *Bot) showMusic(ctx context.Context, chatID int64, offset int) {
 		if b.api.macFilesPrefix != "" {
 			note = "Локальный сервер больших файлов включён."
 		}
-		_ = b.api.sendMessage(ctx, chatID, "🎵 Музыки из Telegram пока нет. Пришлите боту аудиофайлы или документы с музыкой. "+note, b.mainKeyboard())
+		_ = b.api.sendMessage(ctx, chatID, "🎵 Музыки из Telegram пока нет. Пришлите боту аудиофайлы или документы с музыкой. "+note, b.menuKeyboard(ctx, chatID))
 		return
 	}
 	rows := make([][]InlineKeyboardButton, 0, 11)

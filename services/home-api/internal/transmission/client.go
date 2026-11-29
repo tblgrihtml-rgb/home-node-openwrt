@@ -49,6 +49,7 @@ type TorrentFile struct {
 type TorrentLayout struct {
 	ID                      int64         `json:"id"`
 	Name                    string        `json:"name"`
+	DownloadDir             string        `json:"downloadDir"`
 	MetadataPercentComplete float64       `json:"metadataPercentComplete"`
 	Files                   []TorrentFile `json:"files"`
 }
@@ -74,6 +75,17 @@ func (c *Client) AddTorrent(ctx context.Context, torrent []byte, downloadDir str
 	return c.add(ctx, map[string]any{
 		"metainfo":     base64.StdEncoding.EncodeToString(torrent),
 		"download-dir": downloadDir,
+	})
+}
+
+func (c *Client) AddTorrentPaused(ctx context.Context, torrent []byte, downloadDir string) (map[string]any, error) {
+	if len(torrent) < 10 || len(torrent) > 8<<20 {
+		return nil, errors.New("invalid torrent file size")
+	}
+	return c.add(ctx, map[string]any{
+		"metainfo":     base64.StdEncoding.EncodeToString(torrent),
+		"download-dir": downloadDir,
+		"paused":       true,
 	})
 }
 
@@ -115,7 +127,7 @@ func (c *Client) Layout(ctx context.Context, id int64) (TorrentLayout, error) {
 	var result struct {
 		Torrents []TorrentLayout `json:"torrents"`
 	}
-	fields := []string{"id", "name", "metadataPercentComplete", "files"}
+	fields := []string{"id", "name", "downloadDir", "metadataPercentComplete", "files"}
 	if err := c.call(ctx, "torrent-get", map[string]any{"ids": []int64{id}, "fields": fields}, &result); err != nil {
 		return TorrentLayout{}, err
 	}
@@ -123,6 +135,15 @@ func (c *Client) Layout(ctx context.Context, id int64) (TorrentLayout, error) {
 		return TorrentLayout{}, errors.New("torrent not found")
 	}
 	return result.Torrents[0], nil
+}
+
+func (c *Client) SelectFiles(ctx context.Context, id int64, wanted, unwanted []int) error {
+	if id <= 0 || len(wanted) == 0 {
+		return errors.New("invalid torrent file selection")
+	}
+	return c.call(ctx, "torrent-set", map[string]any{
+		"ids": []int64{id}, "files-wanted": wanted, "files-unwanted": unwanted,
+	}, nil)
 }
 
 func (c *Client) RenamePath(ctx context.Context, id int64, path, name string) error {
